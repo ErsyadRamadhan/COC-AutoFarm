@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Debug & temporary screenshots
+temp_screen.png
+debug_screen.png
+screen.png
+ui_preview.png
+cand_*.png
+strip_*.png
+*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

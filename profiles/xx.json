@@ -1,0 +1,44 @@
+[
+    {
+        "type": "Naga",
+        "qty": "19",
+        "pattern": "Troops_498",
+        "interval": "Default"
+    },
+    {
+        "type": "Hero",
+        "qty": "1",
+        "pattern": "Hero_751",
+        "interval": "Default"
+    },
+    {
+        "type": "Hero",
+        "qty": "1",
+        "pattern": "Hero_815",
+        "interval": "0"
+    },
+    {
+        "type": "Hero",
+        "qty": "1",
+        "pattern": "Hero_751",
+        "interval": "Default"
+    },
+    {
+        "type": "Hero",
+        "qty": "1",
+        "pattern": "Hero_815",
+        "interval": "Default"
+    },
+    {
+        "type": "Spell",
+        "qty": "11",
+        "pattern": "Spell_950",
+        "interval": "0"
+    },
+    {
+        "type": "Spell",
+        "qty": "4",
+        "pattern": "Spell_93",
+        "interval": "2.4"
+    }
+]
