@@ -7,6 +7,43 @@ HOME_TEMPLATES = [
 ]
 
 
+def parse_reload_delay(value):
+    """Parse reload_delay setting ('Auto', '1m'..'10m', 'Off', '30s') into seconds or None.
+
+    Returns:
+        None  -> Auto-reload disabled ('Off')
+        0.0   -> Immediate reload ('Auto')
+        float -> Wait duration in seconds before clicking RELOAD
+    """
+    if value is None:
+        return 0.0
+    text = str(value).strip().lower()
+    if not text or text in ("auto", "instant", "0", "0m", "0s"):
+        return 0.0
+    if text == "off":
+        return None
+    if text.endswith("menit"):
+        num_str = text[:-5].strip()
+        mult = 60.0
+    elif text.endswith("min"):
+        num_str = text[:-3].strip()
+        mult = 60.0
+    elif text.endswith("m"):
+        num_str = text[:-1].strip()
+        mult = 60.0
+    elif text.endswith("s"):
+        num_str = text[:-1].strip()
+        mult = 1.0
+    else:
+        num_str = text
+        mult = 60.0
+    try:
+        sec = float(num_str) * mult
+        return max(0.0, sec)
+    except ValueError:
+        return 0.0
+
+
 def evaluate_loot(gold, elixir, dark, min_gold, min_elixir, min_dark, loot_mode="AND"):
     """Evaluasi apakah loot memenuhi target sesuai mode ('AND', 'OR', 'TOTAL')."""
     mode = (loot_mode or "AND").strip().upper()
@@ -179,11 +216,69 @@ class BotEngine:
         self._sleep(0.5)
         self._set_state("DETECT_SCREEN")
 
+    def _handle_connection_lost(self, pos, target=None):
+        """Tangani popup 'Connection lost / Another device' dengan delay reload yang bisa diatur."""
+        self.detect_misses = 0
+        self.returning_since = time.time()
+        self._set_state("CONNECTION_LOST")
+        raw_delay = (target or {}).get("reload_delay", "Auto")
+        delay_sec = parse_reload_delay(raw_delay)
+
+        if delay_sec is None:
+            self.ui.log("[!] Connection lost terdeteksi. Reload = Off, menunggu...")
+            self._sleep(3.0)
+            self._set_state("DETECT_SCREEN")
+            return
+
+        if delay_sec > 0:
+            self.ui.log(
+                f"[!] Connection lost (Another device)! Menunggu {raw_delay} sebelum klik RELOAD..."
+            )
+            remaining = delay_sec
+            while remaining > 0 and self.ui.bot_running:
+                chunk = min(60.0, remaining)
+                if not self._sleep(chunk):
+                    return
+                remaining -= chunk
+                if remaining >= 30.0 and self.ui.bot_running:
+                    mins_left = max(1, int(round(remaining / 60.0)))
+                    self.ui.log(f"[*] Menunggu reload... sisa ~{mins_left} menit.")
+            if not self.ui.bot_running:
+                return
+            fresh = self.ui.adb.capture_screen()
+            if fresh is not None and hasattr(self.ui.eye, "detect_screen"):
+                st_now, pos_now = self.ui.eye.detect_screen(fresh)
+                if st_now == "CONNECTION_LOST" and pos_now and (pos_now[0] > 0 or pos_now[1] > 0):
+                    pos = pos_now
+                elif st_now not in ("CONNECTION_LOST", "UNKNOWN"):
+                    self.ui.log(f"[*] Layar sudah berpindah ke {st_now}, batal klik RELOAD.")
+                    self._set_state("DETECT_SCREEN")
+                    return
+        else:
+            self.ui.log("[!] Connection lost terdeteksi! Auto Reload klik RELOAD...")
+            if not self._sleep(1.0):
+                return
+
+        if not self.ui.bot_running:
+            return
+        has_pos = bool(pos and (pos[0] > 0 or pos[1] > 0))
+        if has_pos:
+            self.ui.adb.click(pos[0], pos[1])
+        else:
+            self.ui.adb.click_canonical(380, 460)
+        self._zoomed_out_search = False
+        self.ui.log("[+] Klik RELOAD! Menunggu Clash of Clans memuat ulang...")
+        self._sleep(5.0)
+        self._set_state("DETECT_SCREEN")
+
     def _try_handle_event_overlay(self, screen, target=None):
-        """Deteksi & tangani popup event dari state mana pun. Return True jika tertangani."""
+        """Deteksi & tangani popup event / connection lost dari state mana pun. Return True jika tertangani."""
         if not hasattr(self.ui.eye, "detect_screen"):
             return False
         detected, pos = self.ui.eye.detect_screen(screen)
+        if detected == "CONNECTION_LOST":
+            self._handle_connection_lost(pos, target)
+            return True
         if detected == "EVENT_CHEST":
             self._handle_event_chest(pos)
             return True
@@ -441,7 +536,10 @@ class BotEngine:
 
         has_pos = bool(pos and (pos[0] > 0 or pos[1] > 0))
 
-        if detected == "EVENT_CHEST":
+        if detected == "CONNECTION_LOST":
+            self._handle_connection_lost(pos, target)
+
+        elif detected == "EVENT_CHEST":
             self._handle_event_chest(pos)
 
         elif detected == "EVENT_CONTINUE":

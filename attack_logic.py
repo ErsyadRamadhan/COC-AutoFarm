@@ -409,6 +409,7 @@ class AttackLogic:
                                 return False
                             continue
                         if state in (
+                            "CONNECTION_LOST",
                             "BATTLE_END",
                             "HOME",
                             "EVENT_CHEST",

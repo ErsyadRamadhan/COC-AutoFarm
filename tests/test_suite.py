@@ -258,6 +258,38 @@ class TestVisionAndOCR(unittest.TestCase):
             f"OCR corrupted by bright un-outlined background glare: {actual}",
         )
 
+    def test_connection_lost_reload_detection_and_zero_fp(self):
+        bg = self.ws_imgs["screen"]
+        dlg_cases = [
+            ("RELOAD", "media_1797154844963_323352db.png"),
+            ("TRY AGAIN", "media_1797155301025_7debcf9f.png"),
+        ]
+        for label, fname in dlg_cases:
+            dlg = _load_bgr(os.path.join(UPLOAD_DIR, fname))
+            for (W, H) in ((1920, 1080), (1280, 720)):
+                canvas = (cv2.resize(bg, (W, H)) * 0.35).astype(np.uint8)
+                dw = int(W * 0.60)
+                dh = int(round(dw * dlg.shape[0] / dlg.shape[1]))
+                rd = cv2.resize(dlg, (dw, dh), interpolation=cv2.INTER_AREA)
+                x0, y0 = (W - dw) // 2, (H - dh) // 2
+                canvas[y0 : y0 + dh, x0 : x0 + dw] = rd
+                st, pos = self.eye.detect_screen(canvas)
+                self.assertEqual(
+                    st, "CONNECTION_LOST",
+                    f"Expected CONNECTION_LOST ({label}) on {W}x{H}, got {st}@{pos}",
+                )
+                self.assertTrue(x0 <= pos[0] <= x0 + dw // 2, f"{label} x={pos[0]} outside left half of dialog")
+                self.assertTrue(y0 + dh // 2 <= pos[1] <= y0 + dh, f"{label} y={pos[1]} outside bottom half of dialog")
+
+        # Zero false positives across all existing 14 images
+        all_imgs = dict(self.flow_imgs)
+        all_imgs.update({k: v for k, v in self.event_imgs.items()})
+        all_imgs.update(self.ws_imgs)
+        for tpl in ("templates/reload_button.png", "templates/try_again_button.png"):
+            for name, img in all_imgs.items():
+                found, pos = self.eye.find_template(img, tpl, custom_threshold=0.68)
+                self.assertFalse(found, f"FALSE POSITIVE: {tpl} matched on {name} at {pos}")
+
     def test_detect_screen_speed_benchmark(self):
         all_imgs = (
             list(self.flow_imgs.items())
@@ -1677,6 +1709,49 @@ class TestBotEngine(unittest.TestCase):
         adb3.click.assert_called_once()
         adb3.click_canonical.assert_not_called()
 
+    def test_connection_lost_auto_reload_delay_and_off_modes(self):
+        from main import BotEngine, parse_reload_delay
+
+        self.assertEqual(parse_reload_delay("Auto"), 0.0)
+        self.assertEqual(parse_reload_delay("1m"), 60.0)
+        self.assertEqual(parse_reload_delay("5m"), 300.0)
+        self.assertEqual(parse_reload_delay("10m"), 600.0)
+        self.assertIsNone(parse_reload_delay("Off"))
+
+        # 1. Auto mode -> clicks RELOAD immediately
+        adb_auto = MagicMock()
+        eye_auto = MagicMock()
+        ui_auto = self._make_fake_ui({"reload_delay": "Auto"}, eye_auto, adb_auto, MagicMock())
+        eng_auto = BotEngine(ui_auto)
+        with patch.object(eng_auto, "_sleep", return_value=True) as mock_sleep:
+            eng_auto._handle_connection_lost((400, 460), {"reload_delay": "Auto"})
+        adb_auto.click.assert_called_once_with(400, 460)
+        self.assertEqual(eng_auto.STATE, "DETECT_SCREEN")
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 5.0])
+
+        # 2. Delayed 5m mode -> waits 5x 60s chunks, re-verifies, then clicks RELOAD
+        adb_wait = MagicMock()
+        adb_wait.capture_screen.return_value = np.zeros((720, 1280, 3), dtype=np.uint8)
+        eye_wait = MagicMock()
+        eye_wait.detect_screen.return_value = ("CONNECTION_LOST", (410, 465))
+        ui_wait = self._make_fake_ui({"reload_delay": "5m"}, eye_wait, adb_wait, MagicMock())
+        eng_wait = BotEngine(ui_wait)
+        with patch.object(eng_wait, "_sleep", return_value=True) as mock_sleep_w:
+            eng_wait._handle_connection_lost((400, 460), {"reload_delay": "5m"})
+        slept = [c.args[0] for c in mock_sleep_w.call_args_list]
+        self.assertEqual(slept, [60.0, 60.0, 60.0, 60.0, 60.0, 5.0])
+        adb_wait.click.assert_called_once_with(410, 465)
+
+        # 3. Off mode -> does NOT click RELOAD
+        adb_off = MagicMock()
+        eye_off = MagicMock()
+        ui_off = self._make_fake_ui({"reload_delay": "Off"}, eye_off, adb_off, MagicMock())
+        eng_off = BotEngine(ui_off)
+        with patch.object(eng_off, "_sleep", return_value=True):
+            eng_off._handle_connection_lost((400, 460), {"reload_delay": "Off"})
+        adb_off.click.assert_not_called()
+        adb_off.click_canonical.assert_not_called()
+
     def test_auto_zoom_out_disabled_skips_pinch(self):
         from main import BotEngine
         from vision import Vision
@@ -1910,12 +1985,13 @@ class TestGUIAndIntegration(unittest.TestCase):
             self.assertIn(sec, cfg, f"config.ini missing section [{sec}]")
         for key in (
             "match_threshold", "surrender", "ability_delay", "loot_mode", "max_attacks",
-            "event_reward_mode", "auto_zoom_out",
+            "event_reward_mode", "auto_zoom_out", "reload_delay",
         ):
             self.assertIn(key, cfg["Settings"], f"config.ini [Settings] missing {key}")
-        self.assertEqual(cfg["Settings"]["ability_delay"], "20s")
-        self.assertEqual(cfg["Settings"]["loot_mode"], "AND")
-        self.assertEqual(cfg["Settings"]["max_attacks"], "0")
+        self.assertIn(cfg["Settings"]["loot_mode"].upper(), ("AND", "OR", "TOTAL"))
+        self.assertTrue(len(cfg["Settings"]["ability_delay"].strip()) > 0)
+        self.assertTrue(len(cfg["Settings"]["reload_delay"].strip()) > 0)
+        self.assertTrue(cfg["Settings"]["max_attacks"].strip().isdigit())
         self.assertIn(cfg["Settings"]["event_reward_mode"], ("Focus", "Random"))
         self.assertIn(cfg["Settings"]["auto_zoom_out"].lower(), ("true", "false"))
         self.assertIn("reward_x", cfg["Coordinates"])

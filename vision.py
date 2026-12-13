@@ -40,6 +40,8 @@ DEFAULT_ROIS = {
     "surrender_button.png": (0.0, 0.58, 0.25, 0.92),
     "end_battle_button.png": (0.0, 0.58, 0.25, 0.92),
     "surrender_okay.png": (0.45, 0.42, 0.78, 0.80),
+    "reload_button.png": (0.14, 0.52, 0.54, 0.84),
+    "try_again_button.png": (0.14, 0.52, 0.56, 0.84),
     "star_bonus_claim.png": (0.36, 0.66, 0.66, 0.90),
     "event_continue.png": (0.34, 0.76, 0.66, 0.96),
     "event_chest.png": (0.0, 0.48, 0.34, 0.82),
@@ -65,6 +67,8 @@ TEMPLATE_REF_HEIGHTS = {
     "return_home.png": 756.0,
     "find_match.png": 860.0,
     "next_button.png": 860.0,
+    "reload_button.png": 900.0,
+    "try_again_button.png": 900.0,
     "end_battle_button.png": 1080.0,
     "gold_icon.png": 1080.0,
     "elixir_icon.png": 1080.0,
@@ -298,6 +302,21 @@ class Vision:
         # 9. SCOUTING before IN_BATTLE (End Battle is also visible during Scouting)
         # 10. IN_BATTLE (new Surrender or classic End Battle)
         # 11. HOME (new Battle or classic Attack!)
+        img_h, img_w = main.shape[:2]
+        # Fast O(0.1ms) dark-dialog pre-check for CONNECTION_LOST (#1B1B1B centered Android dialog)
+        center_patch = main[
+            int(img_h * 0.42) : int(img_h * 0.58),
+            int(img_w * 0.35) : int(img_w * 0.65),
+        ]
+        if center_patch.size > 0 and float(center_patch.mean()) <= 85.0:
+            found_rl, pos_rl, _ = self.find_any(
+                main,
+                (t("reload_button.png"), t("try_again_button.png")),
+                custom_threshold=max(self.threshold, 0.72),
+            )
+            if found_rl:
+                return "CONNECTION_LOST", pos_rl
+
         checks = (
             ("SURRENDER_MODAL", (t("surrender_okay.png"),), max(self.threshold, 0.72)),
             ("STAR_BONUS", (t("star_bonus_claim.png"),), max(self.threshold, 0.72)),
@@ -312,7 +331,6 @@ class Vision:
             ("HOME", (t("battle_button.png"), t("attack_button.png")), max(self.threshold, 0.68)),
         )
 
-        img_h, img_w = main.shape[:2]
         for state, paths, thresh in checks:
             found, pos, _ = self.find_any(main, paths, custom_threshold=thresh)
             if found:

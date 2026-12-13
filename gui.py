@@ -79,6 +79,7 @@ LOOT_MODES = ["AND", "OR", "TOTAL"]
 REWARD_MODES = ("Focus", "Random")
 SURRENDER_OPTIONS = ["Off", "40s", "50s", "60s", "70s", "80s", "90s"]
 ABILITY_OPTIONS = ["Off", "10s", "15s", "20s", "25s"]
+RELOAD_OPTIONS = ["Auto", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", "10m", "Off"]
 
 STATE_COLORS = {
     "IDLE":            (C_INNER,    C_MUTED),
@@ -95,6 +96,7 @@ STATE_COLORS = {
     "EVENT_CONTINUE":  ("#1B2436",  "#93C5FD"),
     "PICK_REWARD":     (C_CYAN_BG,  C_CYAN_TXT),
     "STAR_BONUS":      ("#282113",  GOLD_C),
+    "CONNECTION_LOST": (C_RED_BG,   C_RED_TXT),
 }
 
 
@@ -387,6 +389,7 @@ class CoCMasterUI(ctk.CTk):
             "max_attacks": 0,
             "reward_mode": "Focus",
             "auto_zoom_out": True,
+            "reload_delay": "Auto",
         }
         self._stats = {"attacks": 0, "skips": 0, "gold": 0, "elixir": 0, "dark": 0}
         self._engine_state = "IDLE"
@@ -692,6 +695,8 @@ class CoCMasterUI(ctk.CTk):
         self.lbl_card_loot.configure(text=self._t("card_target_loot"))
         self.lbl_loot_mode.configure(text=self._t("lbl_mode"))
         self.lbl_card_battle.configure(text=self._t("card_battle_rules"))
+        self.lbl_reload.configure(text=self._t("lbl_reload"))
+        self._tip_reload.set_text(self._t("tip_reload"))
         self.lbl_surrender.configure(text=self._t("lbl_surrender"))
         self.lbl_ability.configure(text=self._t("lbl_ability"))
         self.lbl_max_atk.configure(text=self._t("lbl_max_atk"))
@@ -832,6 +837,25 @@ class CoCMasterUI(ctk.CTk):
             bh, text=self._t("card_battle_rules"), font=(FONT, 12, "bold"), text_color=C_TEXT
         )
         self.lbl_card_battle.pack(side="left")
+
+        saved_reload = self.config["Settings"].get("reload_delay", "Auto").strip() or "Auto"
+        reload_vals = list(RELOAD_OPTIONS)
+        if saved_reload not in reload_vals:
+            reload_vals.append(saved_reload)
+        self.reload_val = ctk.CTkOptionMenu(
+            bh, values=reload_vals, width=74, height=26, corner_radius=6,
+            dynamic_resizing=False, fg_color=C_INNER, button_color=C_SLATE,
+            button_hover_color=C_SLATE_H, text_color=C_TEXT,
+            font=(MONO, 11, "bold"),
+            command=lambda _: self._on_config_edited(),
+        )
+        self.reload_val.set(saved_reload)
+        self.reload_val.pack(side="right")
+        self._tip_reload = _Tooltip(self.reload_val, self._t("tip_reload"))
+        self.lbl_reload = ctk.CTkLabel(
+            bh, text=self._t("lbl_reload"), font=(FONT, 10), text_color=C_FAINT
+        )
+        self.lbl_reload.pack(side="right", padx=(0, 6))
 
         battle_fields = ctk.CTkFrame(battle_card, fg_color="transparent")
         battle_fields.pack(fill="x", padx=14, pady=(0, 8))
@@ -2102,6 +2126,7 @@ class CoCMasterUI(ctk.CTk):
         self.config["Settings"]["max_attacks"] = str(parse_number(self.ent_max_atk.get()))
         self.config["Settings"]["event_reward_mode"] = self._get_reward_mode_canonical()
         self.config["Settings"]["auto_zoom_out"] = "true" if bool(self.auto_zoom_out_var.get()) else "false"
+        self.config["Settings"]["reload_delay"] = self.reload_val.get()
         self.config["Settings"]["language"] = self.lang.lower()
         self._write_config()
         self._refresh_settings_snapshot()
@@ -3139,6 +3164,7 @@ class CoCMasterUI(ctk.CTk):
             "max_attacks": parse_number(self.ent_max_atk.get()),
             "reward_mode": self._get_reward_mode_canonical(),
             "auto_zoom_out": bool(self.auto_zoom_out_var.get()),
+            "reload_delay": self.reload_val.get(),
         }
         with self._settings_lock:
             self._settings_snapshot = snap

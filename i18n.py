@@ -27,6 +27,7 @@ STATE_LABELS = {
         "EVENT_CONTINUE": "LANJUTKAN",
         "PICK_REWARD": "PILIH HADIAH",
         "STAR_BONUS": "BONUS BINTANG",
+        "CONNECTION_LOST": "TERPUTUS",
     },
     "EN": {
         "IDLE": "IDLE",
@@ -43,6 +44,7 @@ STATE_LABELS = {
         "EVENT_CONTINUE": "CONTINUE",
         "PICK_REWARD": "PICK REWARD",
         "STAR_BONUS": "STAR BONUS",
+        "CONNECTION_LOST": "CONN LOST",
     },
 }
 
@@ -80,6 +82,8 @@ STRINGS = {
         "reward_mode_focus": "Fokus",
         "reward_mode_random": "Acak",
         "lbl_auto_zoom_out": "Auto Zoom Out",
+        "lbl_reload": "Reload",
+        "tip_reload": "Jeda klik RELOAD saat muncul Connection lost / Another device (Auto = langsung, 1m-10m = tunggu dulu, Off = nonaktif)",
         "tip_event_reward": "Mode pilih pop-up Pick a Reward saat serang (Fokus = titik 1 / kalibrasi, Acak = kartu 1-3)",
         "tip_auto_zoom_out": "Otomatis pinch zoom-out dari tengah layar saat scouting base musuh",
 
@@ -274,6 +278,8 @@ STRINGS = {
         "reward_mode_focus": "Focus",
         "reward_mode_random": "Random",
         "lbl_auto_zoom_out": "Auto Zoom Out",
+        "lbl_reload": "Reload",
+        "tip_reload": "Auto-reload delay on Connection lost / Another device popup (Auto = instant, 1m-10m = wait first, Off = disabled)",
         "tip_event_reward": "Mid-battle Pick a Reward popup mode (Focus = card 1 / calibrated, Random = cards 1-3)",
         "tip_auto_zoom_out": "Automatically pinch zoom-out from screen center when scouting enemy base",
 

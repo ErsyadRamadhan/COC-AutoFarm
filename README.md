@@ -10,7 +10,7 @@
 [![OpenCV](https://img.shields.io/badge/OpenCV-Vision-5C3EE8?logo=opencv&logoColor=white)](https://opencv.org/)
 [![Tesseract OCR](https://img.shields.io/badge/Tesseract-OCR-4285F4?logo=google&logoColor=white)](https://github.com/UB-Mannheim/tesseract/wiki)
 [![UI](https://img.shields.io/badge/UI-CustomTkinter%20%7C%20ID%20%2F%20EN-167E52)](#bilingual-desktop-ui)
-[![Tests](https://img.shields.io/badge/Tests-49%20Passed-4ADE80)](#testing)
+[![Tests](https://img.shields.io/badge/Tests-51%20Passed-4ADE80)](#testing)
 
 </div>
 
@@ -28,6 +28,7 @@
 - Automatically detects and navigates every screen in the modern Clash of Clans attack flow:
   `HOME` -> `MENU_ATTACK (Find a Match)` -> `CONFIRM_ATTACK (Attack!)` -> `SCOUTING` -> `ATTACKING` -> `SURRENDER_MODAL` -> `BATTLE_END (Return Home)`.
 - Supports both **`Surrender`** (0-star) and **`End Battle`** (1+ star) buttons automatically, plus cloud-safe guards so blank loading screens never trigger false clicks.
+- **Connection Lost Auto-Reload (`CONNECTION_LOST`)**: Detects both **`RELOAD`** (*Another device is connecting*) and **`TRY AGAIN`** (*Lost connection with the server*) dialogs and clicks automatically with configurable delay (**`Auto`**, **`1m`–`10m`**, or **`Off`**).
 - Instant-stop interruptible timers across every phase and sleep loop.
 
 ### Smart Event & Reward Automation
@@ -152,6 +153,7 @@ flowchart LR
 | `[Settings]` | `language` | `id` | Interface language (`id` or `en`) |
 | `[Settings]` | `event_reward_mode` | `Focus` | `Pick a Reward!` selection strategy (`Focus` or `Random`) |
 | `[Settings]` | `auto_zoom_out` | `true` | Enable automatic center pinch zoom-out on first scout |
+| `[Settings]` | `reload_delay` | `Auto` | Auto-reload delay on Connection lost (`Auto`, `1m`–`10m`, `Off`) |
 | `[Loot]` | `min_gold`, `min_elixir`, `min_dark` | `300000`, `300000`, `2000` | Minimum resource thresholds (`0` ignores resource) |
 | `[Coordinates]` | `slot_coords` | `[]` | JSON list of calibrated `[x, y]` canonical coordinates (`1280x720`, max 30) |
 | `[Coordinates]` | `reward_coords` | `[]` | Optional JSON list of calibrated `Pick a Reward!` card coordinates (max 3) |
