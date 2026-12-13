@@ -51,6 +51,7 @@ class AttackLogic:
         self.coords = dict(DEFAULT_COORDS)
         self.slot_coords = []
         self.reward_coords = []
+        self._last_reward_idx = None
         if coords:
             self.update_coords(coords)
 
@@ -121,24 +122,64 @@ class AttackLogic:
                 self.coords["reward_x"] = self.reward_coords[0][0]
                 self.coords["reward_y"] = self.reward_coords[0][1]
 
-    def handle_pick_reward(self, mode="Focus", ui=None):
-        """Pilih kartu pada popup 'Pick a Reward' sesuai mode ('Focus' atau 'Random')."""
+    @staticmethod
+    def _compute_dynamic_reward_cards(banner_pos, screen_shape):
+        """Hitung pusat kanonik (1280x720) 3 kartu Pick a Reward relatif terhadap posisi banner
+        sehingga akurat di semua rasio layar (16:9, 21:9, 4:3) tanpa kalibrasi manual."""
+        if not banner_pos or not screen_shape or len(screen_shape) < 2:
+            return None
+        img_h, img_w = int(screen_shape[0]), int(screen_shape[1])
+        bx, by = banner_pos[0], banner_pos[1]
+        if img_w <= 0 or img_h <= 0 or (bx <= 0 and by <= 0):
+            return None
+        card_y = by + (0.355 * img_h)
+        card_dx = 0.356 * img_h
+        cards = []
+        for mult in (-1.0, 0.0, 1.0):
+            nx = max(0.0, min(float(img_w), bx + mult * card_dx))
+            ny = max(0.0, min(float(img_h), card_y))
+            cx = int(round(nx * 1280.0 / float(img_w)))
+            cy = int(round(ny * 720.0 / float(img_h)))
+            cards.append((cx, cy))
+        return cards
+
+    def handle_pick_reward(self, mode="Focus", ui=None, banner_pos=None, screen_shape=None):
+        """Pilih kartu pada popup 'Pick a Reward' sesuai mode ('Focus' atau 'Random').
+        - Mode Random/Acak: memilih acak non-berulang di antara 3 kartu (kalibrasi atau deteksi dinamis).
+        - Mode Focus/Fokus: memilih kartu 1 atau koordinat kalibrasi Fokus."""
         norm = str(mode or "Focus").strip().lower()
         is_random = norm in ("random", "acak")
+        dynamic_cards = self._compute_dynamic_reward_cards(banner_pos, screen_shape)
+
         if is_random:
-            pool = self.reward_coords if len(self.reward_coords) >= 2 else REWARD_CARD_CENTERS
-            base_x, base_y = random.choice(pool)
-            mode_label = "Random"
+            if len(self.reward_coords) >= 2:
+                pool = self.reward_coords
+            elif dynamic_cards:
+                pool = dynamic_cards
+            else:
+                pool = REWARD_CARD_CENTERS
+            indices = list(range(len(pool)))
+            if len(indices) > 1 and self._last_reward_idx in indices:
+                indices = [i for i in indices if i != self._last_reward_idx]
+            chosen_idx = random.choice(indices)
+            self._last_reward_idx = chosen_idx
+            base_x, base_y = pool[chosen_idx]
+            mode_label = f"Random #{chosen_idx + 1}"
         else:
             if self.reward_coords:
                 base_x, base_y = self.reward_coords[0]
             else:
-                base_x = self.coords.get("reward_x", REWARD_CARD_CENTERS[0][0])
-                base_y = self.coords.get("reward_y", REWARD_CARD_CENTERS[0][1])
+                def_x, def_y = REWARD_CARD_CENTERS[0]
+                cur_x = self.coords.get("reward_x", def_x)
+                cur_y = self.coords.get("reward_y", def_y)
+                if dynamic_cards and (cur_x == def_x and cur_y == def_y):
+                    base_x, base_y = dynamic_cards[0]
+                else:
+                    base_x, base_y = cur_x, cur_y
             mode_label = "Focus"
 
-        rx = int(base_x) + random.randint(-8, 8)
-        ry = int(base_y) + random.randint(-8, 8)
+        rx = int(base_x) + random.randint(-6, 6)
+        ry = int(base_y) + random.randint(-6, 6)
         if ui is not None:
             ui.log(f"[+] Pick a Reward terdeteksi! Klik kartu ({rx}, {ry}) [Mode: {mode_label}]")
         self.adb.click_canonical(rx, ry)
@@ -188,32 +229,49 @@ class AttackLogic:
         return None
 
     @staticmethod
-    def _is_pick_reward_visible(eye, screen):
-        """Cek cepat (~15ms) apakah popup 3-kartu Pick a Reward sedang menutupi layar."""
+    def _find_pick_reward_banner(eye, screen):
+        """Cek cepat (~15ms) apakah popup 3-kartu Pick a Reward sedang menutupi layar.
+        Return (found, banner_pos)."""
         if screen is None or eye is None or not hasattr(eye, "find_template"):
-            return False
+            return False, None
         try:
             res = eye.find_template(screen, "templates/pick_reward.png", 0.68)
-            if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], bool):
-                return res[0]
+            if isinstance(res, tuple) and len(res) >= 2 and isinstance(res[0], bool):
+                return res[0], (res[1] if res[0] else None)
         except Exception:
             pass
-        return False
+        return False, None
 
-    def _clear_pick_reward_if_present(self, eye, ui, reward_mode="Focus", max_clears=2):
-        """Tutup popup Pick a Reward bila muncul agar aksi (deploy / Hero ult / surrender)
-        tidak pernah terhalang atau ter-skip. Return True jika sempat menutup popup."""
+    @classmethod
+    def _is_pick_reward_visible(cls, eye, screen):
+        found, _ = cls._find_pick_reward_banner(eye, screen)
+        return found
+
+    def _invoke_pick_reward(self, reward_mode, ui, banner_pos=None, screen_shape=None):
+        """Panggil handle_pick_reward secara aman (kompatibel dengan wrapper/mock 2-arg)."""
+        try:
+            return self.handle_pick_reward(
+                reward_mode, ui, banner_pos=banner_pos, screen_shape=screen_shape
+            )
+        except TypeError:
+            return self.handle_pick_reward(reward_mode, ui)
+
+    def _clear_pick_reward_if_present(self, eye, ui, reward_mode="Focus", max_clears=3):
+        """Tutup popup Pick a Reward bila muncul secara cepat & verifikasi sampai benar-benar hilang.
+        Return True jika sempat menutup popup."""
         cleared = False
         for _ in range(max_clears):
             if not ui.bot_running:
                 return cleared
             screen = self.adb.capture_screen()
-            if not self._is_pick_reward_visible(eye, screen):
+            found, banner_pos = self._find_pick_reward_banner(eye, screen)
+            if not found:
                 break
-            ui.log("[!] Pop-up Pick a Reward menghalangi aksi! Menutup dulu lalu lanjut eksekusi...")
-            self.handle_pick_reward(reward_mode, ui)
+            ui.log("[!] Pop-up Pick a Reward menghalangi aksi! Menutup cepat lalu lanjut eksekusi...")
+            shape = getattr(screen, "shape", None)
+            self._invoke_pick_reward(reward_mode, ui, banner_pos=banner_pos, screen_shape=shape)
             cleared = True
-            if not self._sleep(0.45, ui):
+            if not self._sleep(0.25, ui):
                 return cleared
         return cleared
 
@@ -365,7 +423,9 @@ class AttackLogic:
         )
 
         last_check_ts = time.time()
+        last_pick_ts = last_check_ts
         check_interval = 2.0
+        pick_interval = 0.60
 
         while ui.bot_running:
             now = time.time()
@@ -394,19 +454,26 @@ class AttackLogic:
                     return False
                 break
 
-            # Cek selesai alami & popup Pick a Reward secara berkala
+            # Cek selesai alami & popup Pick a Reward (full check tiap 2.0s)
             if (now - last_check_ts) >= check_interval:
                 last_check_ts = now
+                last_pick_ts = now
                 screen = self.adb.capture_screen()
                 if not ui.bot_running:
                     return False
                 if screen is not None:
                     if hasattr(eye, "detect_screen"):
-                        state, _ = eye.detect_screen(screen)
+                        state, bpos = eye.detect_screen(screen)
                         if state == "PICK_REWARD":
-                            self.handle_pick_reward(reward_mode, ui)
-                            if not self._sleep(0.4, ui):
+                            self._invoke_pick_reward(
+                                reward_mode, ui,
+                                banner_pos=bpos,
+                                screen_shape=getattr(screen, "shape", None),
+                            )
+                            if not self._sleep(0.25, ui):
                                 return False
+                            # Verifikasi cepat jika klik pertama kebetulan saat animasi slide-in
+                            self._clear_pick_reward_if_present(eye, ui, reward_mode, max_clears=2)
                             continue
                         if state in (
                             "CONNECTION_LOST",
@@ -425,8 +492,12 @@ class AttackLogic:
                         if eye.find_template(screen, "templates/return_home.png", 0.65)[0]:
                             ui.log("[*] Match selesai secara alami.")
                             break
+            # Fast-poll Pick a Reward (~15ms) tiap 0.6s agar langsung klik seketika popup muncul!
+            elif (now - last_pick_ts) >= pick_interval:
+                last_pick_ts = now
+                self._clear_pick_reward_if_present(eye, ui, reward_mode, max_clears=2)
 
-            if not self._sleep(0.35 + random.uniform(0.02, 0.08), ui):
+            if not self._sleep(0.25 + random.uniform(0.01, 0.05), ui):
                 return False
 
         return bool(ui.bot_running)

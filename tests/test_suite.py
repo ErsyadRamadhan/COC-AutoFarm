@@ -1063,7 +1063,7 @@ class TestAttackLogic(unittest.TestCase):
         clicks = []
         adb.click_canonical.side_effect = lambda x, y: clicks.append((x, y))
         adb.tap_batch_canonical.return_value = True
-        dummy = np.zeros((473, 1024, 3), dtype=np.uint8)
+        dummy = np.zeros((579, 1024, 3), dtype=np.uint8)
         adb.capture_screen.return_value = dummy
 
         eye = MagicMock()
@@ -1186,7 +1186,7 @@ class TestAttackLogic(unittest.TestCase):
         from attack_logic import AttackLogic
 
         adb = MagicMock()
-        dummy = np.zeros((473, 1024, 3), dtype=np.uint8)
+        dummy = np.zeros((579, 1024, 3), dtype=np.uint8)
         adb.capture_screen.return_value = dummy
         ui = self._make_mock_ui(bot_running=True)
         eye = MagicMock()
@@ -1223,6 +1223,33 @@ class TestAttackLogic(unittest.TestCase):
             [c.args for c in adb.click.call_args_list],
             [(89, 536), (89, 536), (620, 300)],
         )
+
+    def test_pick_reward_dynamic_banner_cards_and_non_repeating_random(self):
+        from attack_logic import AttackLogic
+
+        # 1. Dynamic banner-relative 3 cards on 16:9 (1024x579) match exact Image 4 card centers (~389, ~649, ~907)
+        cards_169 = AttackLogic._compute_dynamic_reward_cards((517, 100), (579, 1024, 3))
+        self.assertEqual(len(cards_169), 3)
+        self.assertAlmostEqual(cards_169[0][0], 389, delta=10)
+        self.assertAlmostEqual(cards_169[1][0], 646, delta=10)
+        self.assertAlmostEqual(cards_169[2][0], 904, delta=10)
+        self.assertAlmostEqual(cards_169[1][1], 380, delta=10)
+
+        # 2. On 21:9 (1024x473), cards automatically stay tighter around center (not drifting off-card!)
+        cards_219 = AttackLogic._compute_dynamic_reward_cards((512, 82), (473, 1024, 3))
+        self.assertGreater(cards_219[0][0], cards_169[0][0])
+        self.assertLess(cards_219[2][0], cards_169[2][0])
+
+        # 3. Non-repeating Random mode never picks the same card index twice in a row
+        adb = MagicMock()
+        logic = AttackLogic(adb, coords={"reward_coords": [[390, 378], [648, 378], [906, 378]]})
+        seen_indices = []
+        for _ in range(12):
+            logic.handle_pick_reward("Acak")
+            seen_indices.append(logic._last_reward_idx)
+        for a, b in zip(seen_indices, seen_indices[1:]):
+            self.assertNotEqual(a, b, f"Random reward repeated same card back-to-back: {seen_indices}")
+        self.assertGreaterEqual(len(set(seen_indices)), 2)
 
 
 class TestBotEngine(unittest.TestCase):

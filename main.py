@@ -202,18 +202,23 @@ class BotEngine:
         self._sleep(0.8)
         self._set_state("DETECT_SCREEN")
 
-    def _handle_pick_reward(self, target=None):
-        """Tangani popup 3-kartu Pick a Reward sesuai mode Focus / Random."""
+    def _handle_pick_reward(self, target=None, banner_pos=None, screen_shape=None):
+        """Tangani popup 3-kartu Pick a Reward secara cepat sesuai mode Focus / Random."""
         self.detect_misses = 0
         self.returning_since = time.time()
         self._set_state("PICK_REWARD")
         reward_mode = (target or {}).get("reward_mode", "Focus")
         if hasattr(self.ui.logic, "handle_pick_reward"):
-            self.ui.logic.handle_pick_reward(reward_mode, self.ui)
+            try:
+                self.ui.logic.handle_pick_reward(
+                    reward_mode, self.ui, banner_pos=banner_pos, screen_shape=screen_shape
+                )
+            except TypeError:
+                self.ui.logic.handle_pick_reward(reward_mode, self.ui)
         else:
             self.ui.log(f"[+] Terdeteksi PICK_REWARD! Klik default kartu ({reward_mode})...")
             self.ui.adb.click_canonical(390, 378)
-        self._sleep(0.5)
+        self._sleep(0.28)
         self._set_state("DETECT_SCREEN")
 
     def _handle_connection_lost(self, pos, target=None):
@@ -289,7 +294,7 @@ class BotEngine:
             self._handle_star_bonus(pos)
             return True
         if detected == "PICK_REWARD":
-            self._handle_pick_reward(target)
+            self._handle_pick_reward(target, banner_pos=pos, screen_shape=getattr(screen, "shape", None))
             return True
         return False
 
@@ -549,7 +554,7 @@ class BotEngine:
             self._handle_star_bonus(pos)
 
         elif detected == "PICK_REWARD":
-            self._handle_pick_reward(target)
+            self._handle_pick_reward(target, banner_pos=pos, screen_shape=getattr(screen, "shape", None))
 
         elif detected == "HOME":
             self.detect_misses = 0
