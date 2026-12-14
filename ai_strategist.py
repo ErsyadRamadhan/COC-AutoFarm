@@ -35,6 +35,7 @@ from coc_knowledge import (
     classify_spell_behavior,
     detect_army_archetype,
     get_item_knowledge,
+    get_siege_pop_policy,
 )
 
 AI_PROVIDERS = ("gemini", "openrouter", "custom")
@@ -79,6 +80,7 @@ AI_UNIT_PRESETS = [
     "Super Minion",
     "Super Witch",
     "Battle Blimp",
+    "Wall Wrecker",
     "Log Launcher",
     "Stone Slammer",
     "Flame Flinger",
@@ -106,6 +108,7 @@ AI_UNIT_PRESETS = [
     "Recall",
     "Revive",
     "Ice Block",
+    "Totem",
 ]
 
 SECRETS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_secrets.json")
@@ -298,7 +301,8 @@ def _build_tactical_prompt(
             "(badges may NOT be in numerical left-to-right order, e.g. `S8` can sit between `S1` and `S2`!). "
             "Also ensure each identified unit matches its slot's listed `type` (Troops/Siege/Hero/Spells). "
             "Carefully distinguish pink `Haste` (speed streaks) from purple `Rage`, "
-            "icy cyan `Freeze`, green `Jump`, orange skull `Poison`, brown `Earthquake`, and green roots `Overgrowth`. "
+            "icy cyan `Freeze`, green `Jump`, orange skull `Poison`, brown `Earthquake`, green roots `Overgrowth`, "
+            "cosmic rock `Totem` (Tank/Blocker), and frozen shield `Ice Block`. "
             "Record every slot in `scanned_army`, optionally recording detected `\"equipment\"` "
             "(e.g. `[\"Giant Arrow\", \"Healer Puppet\"]` or `[\"Eternal Tome\", \"Healing Tome\"]`) on Hero entries, "
             "choose the matching pro `archetype`, and tailor spell timing, equipment-aware hero abilities, and deploy `style` "
@@ -352,11 +356,18 @@ def _build_tactical_prompt(
         "BUFF SPELL CORRIDOR LOCK: Drop Haste, Rage, and Heal (`style='point'`) ONLY along the forward troop flight/march "
         "corridor (Entry -> Core Z5 -> TH) at t=6.5+ as troops advance, NEVER on empty opposite corners of the map. "
         "Pin Freeze/Overgrowth/Lightning on YOLO D1..Dn defense markers (Monolith/Inferno/Scattershot/TH/AD). "
+        "TOTEM & TANK-BLOCKER (TB) SPELL RULE: Drop `Totem` (and `Skeleton`) STRICTLY INSIDE on heavy defenses "
+        "(`D1..Dn`: Air Defense, Monolith, Inferno, Scattershot, Town Hall, Eagle) or core `Z5` to soak aggro "
+        "starting when troops engage (`t >= main_troop_t + 2.0s`, stagger waves 4.5s apart) - NEVER outside on "
+        "`P1..P16` or empty off-corridor corners! Drop `Ice Block` ON TOP of advancing troops/heroes in core "
+        "(`Z5`/forward corridor) to absorb heavy burst, NEVER outside. "
         "Drop Poison only >= 8.0s (after CC emerges) and Revive only >= 16.0s (after a Hero can fall). "
-        "GRAND WARDEN IMMUNITY RULE: Eternal Tome grants TEAM IMMUNITY - NEVER pop it first or at the outer wall! "
+        "ALL HERO ABILITIES & GRAND WARDEN IMMUNITY RULE: Schedule an `ability` step for EVERY deployed Hero "
+        "(do NOT ignore BK, AQ, RC, or MP!). Eternal Tome grants TEAM IMMUNITY - NEVER pop it first or at the outer wall! "
         "Hold GW Eternal Tome `ability` until t=11.0..14.0s when the main army engages TH/Monolith/Scattershot burst "
-        "(GW Fireball allowed at deploy_t + 2.0s), other Hero abilities >= deploy_t + 6.0s (AQ Giant Arrow snipe at "
-        "deploy_t + 0.5s, RC Rocket Spear at deploy_t + 1.0s, BK Earthquake Boots at deploy_t + 2.5s), and `siege_pop` >= deploy_t + 3.0s.\n"
+        "(GW Fireball allowed at deploy_t + 2.5s), AQ Giant Arrow at deploy_t + 0.8s (else >= deploy_t + 9.0s), "
+        "BK Earthquake Boots at deploy_t + 2.5s (else >= deploy_t + 8.5s), RC Rocket Spear at deploy_t + 1.0s "
+        "(else >= deploy_t + 8.0s), MP >= deploy_t + 8.5s, and `siege_pop` >= deploy_t + 3.0s.\n"
         "4. FULL ARMY DEPLOYMENT (MANDATORY): You MUST schedule deploy steps for EVERY listed "
         "active slot and use 100% of each slot's configured qty (do NOT leave any Troop, Siege/CC, "
         "Hero, or Spell slot undeployed or partially deployed, e.g. if a Spell slot has qty=8, "
@@ -707,6 +718,18 @@ _CLEANUP_OR_SUPPORT_TROOP_KEYS = (
 )
 
 _BUFF_CORRIDOR_SPELL_KEYS = ("haste", "rage", "heal")
+_TOTEM_TB_SPELL_KEYS = (
+    "totem",
+    "wall spell",
+    "wall_spell",
+    "spell tembok",
+    "tembok",
+    "ice block",
+    "ice_block",
+    "iceblock",
+    "skeleton",
+    "skelly",
+)
 
 
 def _is_cleanup_only_troop(ai_unit: str) -> bool:
@@ -734,6 +757,39 @@ def _is_poison_spell(ai_unit: str) -> bool:
 
 def _is_revive_spell(ai_unit: str) -> bool:
     return "revive" in str(ai_unit or "").strip().lower()
+
+
+def _is_totem_or_tb_spell(ai_unit: str) -> bool:
+    """Return True for Tank-Blocker (TB) spells (Totem, Ice Block, Skeleton) that MUST drop inside core/defenses."""
+    low = str(ai_unit or "").strip().lower()
+    return any(key in low for key in _TOTEM_TB_SPELL_KEYS)
+
+
+def _effective_spell_behavior(ai_unit: str) -> str:
+    """Return spell behavior defensively, guaranteeing Totem/TB spells stagger single waves."""
+    if _is_totem_or_tb_spell(ai_unit):
+        return "stagger_single"
+    return classify_spell_behavior(ai_unit)
+
+
+def _core_first_zones(corridor: list, valid_points: set) -> list:
+    """Return core-first inner Z* zones (Z5 first, then forward defense corridor), never outer P1..P16."""
+    inner = [
+        z for z in (corridor or [])
+        if z in valid_points and str(z).upper().startswith("Z")
+    ]
+    ordered = []
+    if "Z5" in valid_points:
+        ordered.append("Z5")
+    for z in inner:
+        if z not in ordered:
+            ordered.append(z)
+    if not ordered:
+        for z in ("Z5", "Z2", "Z4", "Z6", "Z8", "Z1", "Z3", "Z7", "Z9"):
+            if z in valid_points:
+                ordered.append(z)
+                break
+    return ordered or ["Z5"]
 
 
 def _buff_spell_corridor_for_side(attack_side: str, base_map: dict, valid_points: set) -> list:
@@ -1012,6 +1068,22 @@ _ZAP_DEFENSE_PRIORITY = {
     "spell_tower": 78,
 }
 
+_TOTEM_DEFENSE_PRIORITY = {
+    "monolith": 100,
+    "air_defense": 98,
+    "inferno": 96,
+    "scattershot": 94,
+    "town_hall": 92,
+    "eagle": 90,
+    "firespitter": 86,
+    "multi_archer_tower": 80,
+    "ricochet_cannon": 78,
+    "multi_gear_tower": 76,
+    "xbow": 72,
+    "spell_tower": 68,
+    "air_sweeper": 62,
+}
+
 
 def _select_pinpoint_spell_targets(
     unit_name: str,
@@ -1020,8 +1092,8 @@ def _select_pinpoint_spell_targets(
     valid_points: set,
     path_zones: list,
 ):
-    """Select prioritized pinned YOLO `D1..Dn` targets for Lightning / Freeze / Overgrowth,
-    falling back cleanly to `path_zones` when no pinned defense markers exist.
+    """Select prioritized pinned YOLO `D1..Dn` targets for Lightning / Freeze / Overgrowth / Totem TB spells,
+    falling back cleanly to `path_zones` (or core-first inner zones for TB spells) when no pinned markers exist.
 
     Returns `(ordered_targets, has_pinned_targets)`.
     """
@@ -1029,8 +1101,11 @@ def _select_pinpoint_spell_targets(
     is_zap = "lightning" in low_u or "zap" in low_u
     is_freeze = "freeze" in low_u
     is_og = "overgrowth" in low_u or low_u == "og"
-    if not (is_zap or is_freeze or is_og):
+    is_tb = _is_totem_or_tb_spell(low_u)
+    if not (is_zap or is_freeze or is_og or is_tb):
         return list(path_zones), False
+
+    fallback_zones = _core_first_zones(path_zones, valid_points) if is_tb else list(path_zones)
 
     pinned_in_map = sorted(
         (p for p in valid_points if isinstance(p, str) and p.startswith("D") and p[1:].isdigit()),
@@ -1049,10 +1124,10 @@ def _select_pinpoint_spell_targets(
                     if nz in valid_points and nz not in z_hits:
                         z_hits.append(nz)
                 if z_hits:
-                    return z_hits + [z for z in path_zones if z not in z_hits], True
+                    return z_hits + [z for z in fallback_zones if z not in z_hits], True
             except Exception:
                 pass
-        return list(path_zones), False
+        return fallback_zones, False
 
     pinned_set = set(pinned_in_map)
     d_targets = []
@@ -1086,7 +1161,11 @@ def _select_pinpoint_spell_targets(
     prio_table = (
         _ZAP_DEFENSE_PRIORITY
         if is_zap
-        else (_FREEZE_DEFENSE_PRIORITY if is_freeze else _OVERGROWTH_DEFENSE_PRIORITY)
+        else (
+            _TOTEM_DEFENSE_PRIORITY
+            if is_tb
+            else (_FREEZE_DEFENSE_PRIORITY if is_freeze else _OVERGROWTH_DEFENSE_PRIORITY)
+        )
     )
     yolo_dets = base_map.get("yolo_detections") if isinstance(base_map, dict) else None
     if isinstance(yolo_dets, list) and yolo_dets:
@@ -1115,7 +1194,7 @@ def _select_pinpoint_spell_targets(
         if mk not in d_targets:
             d_targets.append(mk)
 
-    combined = d_targets + [z for z in path_zones if z not in d_targets]
+    combined = d_targets + [z for z in fallback_zones if z not in d_targets]
     return combined, bool(d_targets)
 
 
@@ -1360,9 +1439,11 @@ def ensure_army_completeness(plan: dict, base_map: dict, slots, slot_limit=None)
                 spell_min_t = max(spell_min_t, main_troop_t + 5.5)
             elif _is_revive_spell(meta["ai_unit"]):
                 spell_min_t = max(spell_min_t, 16.0)
-            behavior = classify_spell_behavior(meta["ai_unit"])
+            behavior = _effective_spell_behavior(meta["ai_unit"])
+            is_tb_spell = _is_totem_or_tb_spell(meta["ai_unit"])
+            tb_fallback = _core_first_zones(buff_corridor, valid_points) if is_tb_spell else path_zones
             pin_targets, has_pinned = _select_pinpoint_spell_targets(
-                meta["ai_unit"], attack_side, base_map, valid_points, path_zones
+                meta["ai_unit"], attack_side, base_map, valid_points, tb_fallback
             )
             if behavior == "stackable":
                 if has_pinned and pin_targets:
@@ -1381,6 +1462,8 @@ def ensure_army_completeness(plan: dict, base_map: dict, slots, slot_limit=None)
                 for wave in range(remaining):
                     if has_pinned and pin_targets:
                         z_pt = pin_targets[wave % len(pin_targets)]
+                    elif is_tb_spell and tb_fallback:
+                        z_pt = tb_fallback[wave % len(tb_fallback)]
                     else:
                         z_pt = path_zones[(spell_cursor + wave) % len(path_zones)]
                     t_w = t_base + wave * 4.5
@@ -1402,12 +1485,19 @@ def ensure_army_completeness(plan: dict, base_map: dict, slots, slot_limit=None)
                 while rem_w > 0:
                     wq = min(per_wave, rem_w)
                     if is_buff_corr:
+                        # Forward-only progression: never cycle back to already-cleared entry zones late!
                         if wq >= 2 and len(target_zones) >= 2:
-                            z_a = target_zones[(wave * 2) % len(target_zones)]
-                            z_b = target_zones[(wave * 2 + 1) % len(target_zones)]
+                            if wave == 0:
+                                z_a, z_b = target_zones[0], target_zones[1]
+                            else:
+                                # Wave 1+ stays in core & deep core (Z5 + deepest corridor zone)
+                                idx_a = min(len(target_zones) - 2, 2)
+                                idx_b = len(target_zones) - 1
+                                z_a, z_b = target_zones[idx_a], target_zones[idx_b]
                             wpts = [z_a, z_b] if z_a != z_b else [z_a]
                         else:
-                            wpts = [target_zones[wave % len(target_zones)]]
+                            idx_f = min(wave, len(target_zones) - 1)
+                            wpts = [target_zones[idx_f]]
                     else:
                         if wq >= 2 and len(target_zones) >= 2:
                             z_a = target_zones[(spell_cursor + wave * 2) % len(target_zones)]
@@ -1485,7 +1575,7 @@ def ensure_army_completeness(plan: dict, base_map: dict, slots, slot_limit=None)
                 last_troop_t = max(last_troop_t, t_added)
                 troop_times.append(t_added)
 
-    # Auto-schedule Grand Warden Eternal Tome ability if GW is deployed without an ability step
+    # Auto-schedule smart role-appropriate abilities for EVERY deployed Hero without an ability step
     if 0 not in hero_ability_slots:
         _has_tr, _first_tr, main_troop_t = _compute_troop_phase_anchors(
             timeline, slot_meta, attack_side
@@ -1516,25 +1606,51 @@ def ensure_army_completeness(plan: dict, base_map: dict, slots, slot_limit=None)
             meta = slot_meta[slot_num]
             if meta["type"].lower() != "hero":
                 continue
-            if not _is_warden_unit(meta["ai_unit"]):
+            if slot_num not in slot_first_deploy_t or slot_num in hero_ability_slots:
                 continue
-            if slot_num in slot_first_deploy_t and slot_num not in hero_ability_slots:
-                gw_deploy_t = slot_first_deploy_t[slot_num]
-                gw_eq_low = " ".join(str(e or "").lower() for e in (meta.get("equipment") or ()))
-                if "fireball" in gw_eq_low and "eternal tome" not in gw_eq_low:
-                    ab_t = round(min(90.0, gw_deploy_t + 2.5), 2)
+            deploy_t = slot_first_deploy_t[slot_num]
+            u_low = str(meta["ai_unit"] or "").strip().lower()
+            eq_low = " ".join(str(e or "").lower() for e in (meta.get("equipment") or ()))
+            if _is_warden_unit(u_low):
+                if "fireball" in eq_low and "eternal tome" not in eq_low:
+                    ab_t = round(min(90.0, deploy_t + 2.5), 2)
                     ab_note = "Auto-complete Grand Warden Fireball"
                 else:
-                    ab_t = round(min(90.0, max(gw_deploy_t + 7.0, main_troop_t + 8.5, th_eta + th_bomb_pad)), 2)
+                    ab_t = round(min(90.0, max(deploy_t + 7.0, main_troop_t + 8.5, th_eta + th_bomb_pad)), 2)
                     ab_note = "Auto-complete Grand Warden Eternal Tome"
-                _add_step(
-                    ab_t,
-                    slot_num,
-                    [],
-                    1,
-                    ab_note,
-                    action="ability",
-                )
+            elif "queen" in u_low or u_low == "aq":
+                if "giant arrow" in eq_low:
+                    ab_t = round(min(90.0, deploy_t + 0.8), 2)
+                    ab_note = "Auto-complete Archer Queen Giant Arrow"
+                else:
+                    ab_t = round(min(90.0, max(deploy_t + 9.0, main_troop_t + 9.5)), 2)
+                    ab_note = "Auto-complete Archer Queen ability"
+            elif "king" in u_low or u_low == "bk":
+                if "earthquake boots" in eq_low or "eq boots" in eq_low or "eqboots" in eq_low:
+                    ab_t = round(min(90.0, deploy_t + 2.5), 2)
+                    ab_note = "Auto-complete Barbarian King Earthquake Boots"
+                else:
+                    ab_t = round(min(90.0, max(deploy_t + 8.5, main_troop_t + 9.0)), 2)
+                    ab_note = "Auto-complete Barbarian King ability"
+            elif "royal champion" in u_low or "champion" in u_low or u_low == "rc":
+                if "rocket spear" in eq_low:
+                    ab_t = round(min(90.0, deploy_t + 1.0), 2)
+                    ab_note = "Auto-complete Royal Champion Rocket Spear"
+                else:
+                    ab_t = round(min(90.0, max(deploy_t + 8.0, main_troop_t + 10.0)), 2)
+                    ab_note = "Auto-complete Royal Champion ability"
+            else:
+                hero_lbl = meta["ai_unit"] if u_low not in ("", "auto") else "Hero"
+                ab_t = round(min(90.0, max(deploy_t + 8.5, main_troop_t + 9.0)), 2)
+                ab_note = f"Auto-complete {hero_lbl} ability"
+            _add_step(
+                ab_t,
+                slot_num,
+                [],
+                1,
+                ab_note,
+                action="ability",
+            )
 
     if not added_any:
         return plan
@@ -1761,7 +1877,7 @@ def validate_and_normalize_plan(
             stype_low = meta["type"].lower()
             is_spell = stype_low in ("spell", "spells")
             if is_spell:
-                behavior = classify_spell_behavior(meta["ai_unit"])
+                behavior = _effective_spell_behavior(meta["ai_unit"])
                 if behavior == "stagger_single" and final_qty >= 2:
                     for wave in range(final_qty):
                         target_pt = filtered_pts[wave % len(filtered_pts)]
@@ -1885,7 +2001,7 @@ def validate_and_normalize_plan(
         s_num = step["slot"]
         meta = slot_meta.get(s_num)
         if meta and meta["type"].lower() in ("spell", "spells"):
-            behavior = classify_spell_behavior(meta["ai_unit"])
+            behavior = _effective_spell_behavior(meta["ai_unit"])
             if behavior != "stackable":
                 spell_steps_by_slot.setdefault(s_num, []).append((idx, step, behavior))
     for s_num, entries in spell_steps_by_slot.items():
@@ -1893,6 +2009,18 @@ def validate_and_normalize_plan(
         meta = slot_meta.get(s_num, {})
         ai_unit_name = meta.get("ai_unit", "")
         is_buff_corr = ensure_complete and _is_buff_corridor_spell(ai_unit_name) and bool(_buff_corridor)
+        is_tb_spell = _is_totem_or_tb_spell(ai_unit_name)
+        tb_targets = []
+        if is_tb_spell:
+            tb_fallback = _core_first_zones(_buff_corridor, valid_points)
+            tb_targets, _tb_has_pinned = _select_pinpoint_spell_targets(
+                ai_unit_name, preferred_side, base_map, valid_points, tb_fallback
+            )
+            if not tb_targets:
+                tb_targets = tb_fallback
+        tb_allowed_inner = set(_buff_corridor_set)
+        if "Z5" in valid_points:
+            tb_allowed_inner.add("Z5")
         slot_min_t = spell_min_t
         if ensure_complete:
             if _is_poison_spell(ai_unit_name):
@@ -1901,6 +2029,7 @@ def validate_and_normalize_plan(
                 slot_min_t = round(min(90.0, max(slot_min_t, 16.0)), 2)
         prev_t = None
         buff_cursor = 0
+        tb_cursor = 0
         for _idx, step, behavior in entries:
             min_gap = 4.5 if behavior == "stagger_single" else (2.8 if is_buff_corr else 2.5)
             target_t = max(step["t"], slot_min_t)
@@ -1908,7 +2037,28 @@ def validate_and_normalize_plan(
                 target_t = prev_t + min_gap
             step["t"] = round(min(90.0, target_t), 2)
             prev_t = step["t"]
-            if is_buff_corr:
+            if is_tb_spell and tb_targets:
+                remapped_tb_pts = []
+                for pid in step.get("points") or []:
+                    is_d_marker = str(pid).startswith("D") and pid in valid_points
+                    is_inner_ok = (pid not in _OUTER_POINT_SET) and (pid in tb_allowed_inner)
+                    if is_d_marker or is_inner_ok:
+                        cand = pid
+                    else:
+                        cand = tb_targets[tb_cursor % len(tb_targets)]
+                        tb_cursor += 1
+                    if cand not in remapped_tb_pts:
+                        remapped_tb_pts.append(cand)
+                    else:
+                        for offset in range(len(tb_targets)):
+                            alt = tb_targets[(tb_cursor + offset) % len(tb_targets)]
+                            if alt not in remapped_tb_pts:
+                                remapped_tb_pts.append(alt)
+                                tb_cursor += offset + 1
+                                break
+                if remapped_tb_pts:
+                    step["points"] = remapped_tb_pts
+            elif is_buff_corr:
                 remapped_spell_pts = []
                 for pid in step.get("points") or []:
                     if pid in _buff_corridor_set or str(pid).startswith("D"):
@@ -2016,7 +2166,23 @@ def validate_and_normalize_plan(
                     step["t"] = min_t
         elif act == "siege_pop":
             if s_num in first_deploy_t:
-                min_t = round(min(90.0, first_deploy_t[s_num] + 3.0), 2)
+                if ensure_complete and s_num in slot_meta:
+                    siege_unit = slot_meta[s_num]["ai_unit"]
+                    pol = get_siege_pop_policy(siege_unit)
+                    min_delay = pol["min_pop_delay"]
+                    if pol["allow_manual_pop"]:
+                        try:
+                            from tactical_planner import compute_siege_entry
+                            se = compute_siege_entry(base_map, attack_side=preferred_side)
+                            dist_px = float(se.get("dist_px", 0.0) or 0.0)
+                            if dist_px > 0.0:
+                                est_travel = min(10.5, max(min_delay, dist_px / 54.0))
+                                min_delay = est_travel
+                        except Exception:
+                            pass
+                    min_t = round(min(90.0, first_deploy_t[s_num] + min_delay), 2)
+                else:
+                    min_t = round(min(90.0, first_deploy_t[s_num] + 3.0), 2)
                 if step["t"] < min_t:
                     step["t"] = min_t
 
@@ -2185,7 +2351,21 @@ def audit_timeline_zero_mistakes(plan: dict, base_map: dict, slots, slot_limit=N
         else:
             if not pts:
                 continue
-            st["points"] = pts
+            if _is_totem_or_tb_spell(meta.get("ai_unit", "")):
+                bm_pts = set((base_map.get("points") or {}).keys()) if isinstance(base_map, dict) else set()
+                d_cands = sorted(
+                    (p for p in bm_pts if isinstance(p, str) and p.startswith("D") and p[1:].isdigit()),
+                    key=lambda m: int(m[1:]),
+                )
+                fallback_inner = d_cands[0] if d_cands else "Z5"
+                safe_tb_pts = []
+                for p in pts:
+                    cand = fallback_inner if p in _OUTER_POINT_SET else p
+                    if cand not in safe_tb_pts:
+                        safe_tb_pts.append(cand)
+                st["points"] = safe_tb_pts or [fallback_inner]
+            else:
+                st["points"] = pts
 
         cleaned.append(st)
 

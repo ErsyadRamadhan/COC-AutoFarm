@@ -897,9 +897,9 @@ def build_local_funnel_plan(
       2. Funnel endpoints (outer 2 points of chosen side) at t=0.0s.
       3. Core troops across middle 2 points at t=2.2s.
       4. Siege / CC at center of attack line at t=3.2s.
-      5. Heroes behind core at t=3.8s (+ optional Grand Warden ability at t=8.5s when include_abilities=True).
-      6. Spells: stagger Freeze/Invis/Overgrowth/Poison (qty=1 spaced 4.5s apart) and spread
-         Haste/Rage/Heal across progressive zones along the push trajectory.
+      5. Heroes behind core at t=3.8s (+ smart role-appropriate abilities for ALL deployed Heroes when include_abilities=True).
+      6. Spells: stagger Freeze/Invis/Overgrowth/Poison and Totem/Ice Block/Skeleton TB spells on inner core/heavy defenses
+         (qty=1 spaced 4.5s apart) and spread Haste/Rage/Heal across progressive zones along the push trajectory.
     """
     side = preferred_side if preferred_side in SIDE_POINTS else _pick_best_offline_side(img_bgr, base_map)
     side_pts = SIDE_POINTS[side]
@@ -921,6 +921,7 @@ def build_local_funnel_plan(
         (i + 1, s) for i, s in enumerate(slots[:limit]) if s.get("type") in TROOP_TYPES
     ]
     t_cur = 0.0
+    main_troop_t = 0.0
     for idx_in_phase, (slot_num, s) in enumerate(troop_entries):
         try:
             qty = max(1, int(s.get("qty", 1)))
@@ -941,6 +942,7 @@ def build_local_funnel_plan(
             })
             _add_sel(funnel_pts)
             t_cur += 2.2
+            main_troop_t = round(t_cur, 2)
             timeline.append({
                 "t": round(t_cur, 2),
                 "slot": slot_num,
@@ -953,6 +955,8 @@ def build_local_funnel_plan(
             _add_sel(core_pts)
             t_cur += 1.0
         else:
+            if idx_in_phase == 0:
+                main_troop_t = round(t_cur, 2)
             timeline.append({
                 "t": round(t_cur, 2),
                 "slot": slot_num,
@@ -987,23 +991,28 @@ def build_local_funnel_plan(
         _add_sel([core_pts[0]])
         t_cur += 0.6
 
-    # 3. Heroes (role-aware placement + optional Grand Warden Eternal Tome at core >= 11.5s)
+    # 3. Heroes (role-aware placement + smart abilities for ALL Heroes when include_abilities=True)
     hero_entries = [
         (i + 1, s) for i, s in enumerate(slots[:limit]) if s.get("type") in HERO_TYPES
     ]
-    warden_slot = None
-    warden_lbl = "Grand Warden"
-    warden_deploy_t = 4.0
+    deployed_heroes_meta = []
     for h_idx, (slot_num, s) in enumerate(hero_entries):
         unit_lbl = str(s.get("ai_unit") or "Hero").strip()
         u_low = unit_lbl.lower()
+        raw_eq = s.get("equipment") or ()
+        if isinstance(raw_eq, str):
+            eq_blob = raw_eq.lower()
+        elif isinstance(raw_eq, (list, tuple)):
+            eq_blob = " ".join(str(e or "").lower() for e in raw_eq)
+        else:
+            eq_blob = ""
         is_rc = ("royal champion" in u_low or "champion" in u_low or u_low == "rc")
         is_flank = ("king" in u_low or u_low == "bk" or "queen" in u_low or u_low == "aq")
-        if is_rc:
+        if is_rc and "rocket spear" not in eq_blob:
             pt = funnel_pts[-1]
             t_hero = round(max(t_cur, 7.0), 2)
             note = f"Deploy {unit_lbl} backend flank"
-        elif is_flank:
+        elif is_flank or is_rc:
             pt = funnel_pts[h_idx % len(funnel_pts)]
             t_hero = round(t_cur, 2)
             note = f"Deploy {unit_lbl} on flank"
@@ -1021,25 +1030,56 @@ def build_local_funnel_plan(
             "note": note,
         })
         _add_sel([pt])
-        if warden_slot is None and "warden" in u_low and "apprentice" not in u_low:
-            warden_slot = slot_num
-            warden_lbl = unit_lbl
-            warden_deploy_t = t_hero
-        if not is_rc:
+        deployed_heroes_meta.append((slot_num, unit_lbl, u_low, t_hero, eq_blob))
+        if not (is_rc and "rocket spear" not in eq_blob):
             t_cur += 0.45
 
-    if include_abilities and warden_slot is not None:
-        timeline.append({
-            "t": round(max(warden_deploy_t + 7.0, 11.5), 2),
-            "slot": warden_slot,
-            "action": "ability",
-            "points": [],
-            "qty": 1,
-            "note": f"Activate {warden_lbl} Eternal Tome",
-        })
+    if include_abilities and deployed_heroes_meta:
+        for slot_num, unit_lbl, u_low, deploy_t, eq_blob in deployed_heroes_meta:
+            if ("warden" in u_low and "apprentice" not in u_low) or u_low == "gw":
+                if "fireball" in eq_blob and "eternal tome" not in eq_blob:
+                    ab_t = round(min(90.0, deploy_t + 2.5), 2)
+                    ab_note = f"Activate {unit_lbl} Fireball"
+                else:
+                    ab_t = round(min(90.0, max(deploy_t + 7.0, main_troop_t + 8.5, 11.5)), 2)
+                    ab_note = f"Activate {unit_lbl} Eternal Tome"
+            elif "queen" in u_low or u_low == "aq":
+                if "giant arrow" in eq_blob:
+                    ab_t = round(min(90.0, deploy_t + 0.8), 2)
+                    ab_note = f"Activate {unit_lbl} Giant Arrow"
+                else:
+                    ab_t = round(min(90.0, max(deploy_t + 9.0, main_troop_t + 9.5)), 2)
+                    ab_note = f"Activate {unit_lbl} ability"
+            elif "king" in u_low or u_low == "bk":
+                if "earthquake boots" in eq_blob or "eq boots" in eq_blob or "eqboots" in eq_blob:
+                    ab_t = round(min(90.0, deploy_t + 2.5), 2)
+                    ab_note = f"Activate {unit_lbl} Earthquake Boots"
+                else:
+                    ab_t = round(min(90.0, max(deploy_t + 8.5, main_troop_t + 9.0)), 2)
+                    ab_note = f"Activate {unit_lbl} ability"
+            elif "royal champion" in u_low or "champion" in u_low or u_low == "rc":
+                if "rocket spear" in eq_blob:
+                    ab_t = round(min(90.0, deploy_t + 1.0), 2)
+                    ab_note = f"Activate {unit_lbl} Rocket Spear"
+                else:
+                    ab_t = round(min(90.0, max(deploy_t + 8.0, main_troop_t + 10.0)), 2)
+                    ab_note = f"Activate {unit_lbl} ability"
+            else:
+                hero_name = unit_lbl if u_low not in ("", "auto") else "Hero"
+                ab_t = round(min(90.0, max(deploy_t + 8.5, main_troop_t + 9.0)), 2)
+                ab_note = f"Activate {hero_name} ability"
+            timeline.append({
+                "t": ab_t,
+                "slot": slot_num,
+                "action": "ability",
+                "points": [],
+                "qty": 1,
+                "note": ab_note,
+            })
 
     # 4. Spells:
     #    - Lightning/Earthquake at t=0.0s
+    #    - Totem/Ice Block/Skeleton TB spells routed STRICTLY onto inner heavy defenses (D1..Dn) or core Z5/forward path
     #    - Freeze/Invisibility/Overgrowth/Poison/Revive staggered qty=1 spaced 4.5s apart
     #    - Haste/Rage/Heal locked strictly to the 4-zone forward troop push corridor
     spell_entries = [
@@ -1048,6 +1088,32 @@ def build_local_funnel_plan(
     if spell_entries:
         path_zones = _spell_path_for_side(side)
         buff_corridor = path_zones[:4]
+        core_first_tb_zones = ["Z5"] + [z for z in buff_corridor if z != "Z5"]
+        tb_d_targets = []
+        if isinstance(base_map, dict) and isinstance(base_map.get("yolo_detections"), list):
+            tb_prio = {
+                "monolith": 100,
+                "air_defense": 98,
+                "inferno": 96,
+                "scattershot": 94,
+                "town_hall": 92,
+                "eagle": 90,
+                "firespitter": 86,
+            }
+            ranked_d = []
+            bm_pts = base_map.get("points") or {}
+            for det in base_map["yolo_detections"]:
+                if not isinstance(det, dict):
+                    continue
+                mk = str(det.get("marker", "") or "").strip().upper()
+                if not (mk.startswith("D") and mk[1:].isdigit() and mk in bm_pts):
+                    continue
+                cls_low = str(det.get("class", "") or "").strip().lower()
+                ranked_d.append((-tb_prio.get(cls_low, int(det.get("priority", 10) or 10)), int(mk[1:]), mk))
+            ranked_d.sort()
+            tb_d_targets = [mk for _, _, mk in ranked_d]
+        tb_zone_pool = tb_d_targets + [z for z in core_first_tb_zones if z not in tb_d_targets]
+
         t_spell_base = max(t_cur + 1.2, 5.2)
         for sp_idx, (slot_num, s) in enumerate(spell_entries):
             try:
@@ -1057,6 +1123,21 @@ def build_local_funnel_plan(
             unit_lbl = str(s.get("ai_unit") or "Spells").strip()
             low_u = unit_lbl.lower()
             is_lightning = "lightning" in low_u or "earthquake" in low_u
+            is_tb = any(
+                k in low_u
+                for k in (
+                    "totem",
+                    "wall spell",
+                    "wall_spell",
+                    "spell tembok",
+                    "tembok",
+                    "ice block",
+                    "ice_block",
+                    "iceblock",
+                    "skeleton",
+                    "skelly",
+                )
+            )
             is_control = any(k in low_u for k in ("freeze", "invis", "overgrowth", "poison", "revive"))
             is_buff = any(k in low_u for k in ("haste", "rage", "heal"))
             zone_pool = buff_corridor if is_buff else path_zones
@@ -1073,6 +1154,21 @@ def build_local_funnel_plan(
                     "note": f"Drop {unit_lbl} on {z_pt}",
                 })
                 _add_sel([z_pt])
+            elif is_tb:
+                tb_base = max(t_spell_base + sp_idx * 1.4, main_troop_t + 2.5)
+                for wave in range(qty):
+                    z_pt = tb_zone_pool[wave % len(tb_zone_pool)]
+                    t_wave = round(min(90.0, tb_base + wave * 4.5), 2)
+                    timeline.append({
+                        "t": t_wave,
+                        "slot": slot_num,
+                        "action": "deploy",
+                        "style": "point",
+                        "points": [z_pt],
+                        "qty": 1,
+                        "note": f"Drop {unit_lbl} TB #{wave + 1} on {z_pt}",
+                    })
+                    _add_sel([z_pt])
             elif is_control:
                 ctrl_base = t_spell_base + sp_idx * 1.4
                 if "poison" in low_u:

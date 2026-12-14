@@ -4,7 +4,7 @@ Provides authoritative, compact tactical rules for:
   - 14 high-priority defenses and their counters (`DEFENSE_PLAYBOOK`)
   - 33 pro troop roles (incl. Super Troops), deploy styles, and synergies (`TROOP_PLAYBOOK`)
   - Pro army archetypes and automatic archetype detector (`ARMY_ARCHETYPES`, `detect_army_archetype`)
-  - 16 spell mechanics, timing, targeting, stacking, and visual bottle cues (`SPELL_PLAYBOOK`, `SPELL_VISUAL_CUES`)
+  - 17 spell mechanics, timing, targeting, stacking, and visual bottle cues (`SPELL_PLAYBOOK`, `SPELL_VISUAL_CUES`)
   - Hero roles, spawn placements, and ability timing (`HERO_PLAYBOOK`)
   - 22 meta Hero Equipments with active/passive timing (`EQUIPMENT_PLAYBOOK`)
   - 7 Siege machines alignment and manual `siege_pop` timing (`SIEGE_PLAYBOOK`)
@@ -17,12 +17,12 @@ DEFENSE_PLAYBOOK = {
     "Town Hall": {
         "threat": "Giga Inferno/Tesla multi-beam + lethal death Poison/Giga Bomb (TH14+).",
         "consequence": "Melts clustered troops and slows/kills core push after TH falls.",
-        "counter": "Warden Eternal Tome as TH falls, Ice Block Giga Bomb, or Freeze TH.",
+        "counter": "Warden Eternal Tome as TH falls, Totem/Ice Block TB in core, or Freeze TH.",
     },
     "Monolith": {
         "threat": "Percentage max-HP single-target shredder.",
         "consequence": "Deletes high-HP Heroes, Dragons, Yetis, and Root Riders in seconds.",
-        "counter": "Freeze every 4.5s, Overgrowth isolate, Skeleton distract, or Rage/Tome burst.",
+        "counter": "Totem TB directly on Monolith, Freeze every 4.5s, Overgrowth isolate, or Rage/Tome burst.",
     },
     "Air Sweeper": {
         "threat": "Directional knockback cone stalling air armies.",
@@ -32,17 +32,17 @@ DEFENSE_PLAYBOOK = {
     "Air Defense": {
         "threat": "Extreme single-target anti-air DPS.",
         "consequence": "Rapidly eliminates Dragons, Balloons, E-Drags, and Battle Blimps.",
-        "counter": "Zap t=0.0s, Giant Arrow snipe, or Haste/Rage blitz.",
+        "counter": "Zap t=0.0s, Giant Arrow snipe, Totem TB soak, or Haste/Rage blitz.",
     },
     "Inferno Tower": {
         "threat": "Single ramps exponentially; Multi hits 5-6 units.",
         "consequence": "Single melts tanks/heroes; Multi shreds Balloons, Bats, and swarms.",
-        "counter": "Freeze Single every 4.5s to reset; Heal or Tome through Multi.",
+        "counter": "Totem TB reset or Freeze Single every 4.5s; Heal/Ice Block/Tome through Multi.",
     },
     "Scattershot": {
         "threat": "Heavy long-range cone splash damage.",
         "consequence": "Wipes clumped air/ground packs and deletes support troops.",
-        "counter": "Freeze on approach, Warden Tome/Ice Block core, or RC snipe.",
+        "counter": "Totem TB soak, Freeze on approach, Warden Tome/Ice Block core, or RC snipe.",
     },
     "Eagle Artillery": {
         "threat": "Global 3-shell splash barrage after ~200 housing deployed.",
@@ -101,7 +101,8 @@ SPELL_VISUAL_CUES = (
     "Clone=light SKY-BLUE double-bubble; "
     "Recall=VIOLET-BLUE swirling portal; "
     "Revive=glowing PINK/GOLD heart-halo; "
-    "Ice Block=frosted DARK-BLUE ice-cube."
+    "Ice Block=frosted DARK-BLUE ice-cube (TB inner shield); "
+    "Totem=slender SLATE-GREY cosmic rock vial w/ stone pebbles (TB inner tank)."
 )
 
 SPELL_PLAYBOOK = {
@@ -148,9 +149,9 @@ SPELL_PLAYBOOK = {
     "Overgrowth": {
         "behavior": "stagger_single",
         "visual": "forest GREEN thorny-roots bottle",
-        "function": "Roots and makes defenses invisible/inactive for ~25s to funnel or isolate threats.",
-        "timing": "t=3.0s..8.0s to cut off a heavy flank or isolate Monolith/Spell Tower/Firespitter.",
-        "target": "Flank defense cluster or Monolith/Spell Tower zone (NOT where troops must path now) (Z1..Z9).",
+        "function": "Roots and makes defenses invisible/inactive for ~25s to isolate heavy flank defenses and shape troop pathing.",
+        "timing": "t=3.0s..8.0s to cut off a heavy flank or isolate Monolith/Spell Tower/Firespitter while shaping pathing.",
+        "target": "Flank defense cluster or Monolith/Spell Tower zone (Z1..Z9/D1..Dn); NEVER block your own intended core path unintentionally.",
         "stacking": "STAGGER_SINGLE: ALWAYS qty=1 per step; never double-drop on the same zone.",
     },
     "Invisibility": {
@@ -227,11 +228,19 @@ SPELL_PLAYBOOK = {
     },
     "Ice Block": {
         "behavior": "stagger_single",
-        "visual": "frosted DARK-BLUE ice-cube bottle",
-        "function": "Shields troops in place with huge damage reduction while freezing them briefly.",
-        "timing": "t=7.0s..16.0s right before TH Giga Bomb, Monolith lock, or Scattershot volley lands.",
-        "target": "Clustered frontline troops/Heroes under TH Giga Bomb, Monolith, or Scattershot fire (Z1..Z9).",
+        "visual": "frosted DARK-BLUE ice-cube bottle (1-housing Dark Spell)",
+        "function": "Dark Spell: encases friendly troops/Heroes in protective ice absorbing massive burst damage (~86-90%+ reduction) as an inner Tank/Blocker (TB).",
+        "timing": "t=7.0s..16.0s right before TH Giga Bomb, Monolith lock, Inferno, or Scattershot volley lands on advancing core.",
+        "target": "MUST drop INSIDE directly ON TOP of advancing troops/Heroes in core under heavy burst (Z1..Z9/D1..Dn); NEVER outside on empty perimeter grass (P1..P16).",
         "stacking": "STAGGER_SINGLE: ALWAYS qty=1 per step spaced >=5.0s apart.",
+    },
+    "Totem": {
+        "behavior": "stagger_single",
+        "visual": "slender SLATE-GREY cosmic rock vial with stone pebbles (1-housing Elixir Spell)",
+        "function": "Elixir Spell: drops a high-HP cosmic rock Totem that briefly stuns nearby buildings and forces nearby air+ground defenses to retarget onto the Totem as a Tank/Blocker (TB).",
+        "timing": "t=5.0s..15.0s right ahead of or alongside advancing troops/Heroes entering heavy defense fire.",
+        "target": "MUST drop INSIDE directly onto heavy defense clusters (Air Defense, Monolith, Inferno, Scattershot, Town Hall) (D1..Dn/Z1..Z9); NEVER outside on empty perimeter grass (P1..P16).",
+        "stacking": "STAGGER_SINGLE: ALWAYS qty=1 per step spaced >=4.5s across distinct heavy defense clusters (never dump all Totems at once).",
     },
 }
 
@@ -442,31 +451,31 @@ HERO_PLAYBOOK = {
     "Barbarian King": {
         "role": "High-HP frontline tank and funnel clearer.",
         "placement": "flank",
-        "ability_timing": "t=9.0s..15.0s once tanking heavy fire or breaking into a flank compartment (min +2.0s after deploy).",
+        "ability_timing": "t=9.0s..15.0s once tanking heavy fire or breaking into a flank compartment; MUST pop ability before dying (min +2.0s after deploy).",
         "min_ability_delay": 2.0,
     },
     "Archer Queen": {
         "role": "High-DPS ranged snipe, funnel anchor, or Giant Arrow Air Defense/Sweeper snipe.",
         "placement": "flank",
-        "ability_timing": "Early (deploy_t + 0.5s..2.0s) if sniping with Giant Arrow, or t=10.0s..16.0s under pressure.",
+        "ability_timing": "Early (deploy_t + 0.5s..2.0s) if sniping with Giant Arrow, or t=10.0s..16.0s under pressure; MUST pop ability before dying.",
         "min_ability_delay": 0.5,
     },
     "Grand Warden": {
-        "role": "Core support aura + Eternal Tome invulnerability for main army & Blimp.",
+        "role": "Core support aura + Eternal Tome team immunity saved for heavy multi-defense convergence, TH Giga Bomb, or rescuing troops under heavy fire.",
         "placement": "core_behind",
-        "ability_timing": "t=7.0s..12.0s when main push hits TH/Monolith/Scattershot/Eagle burst (min +2.0s after deploy).",
+        "ability_timing": "Save Eternal Tome for heavy multi-defense convergence, TH Giga Bomb, or rescuing troops/Heroes under heavy fire (t=7.0s..12.0s; MUST pop before dying, min +2.0s after deploy).",
         "min_ability_delay": 2.0,
     },
     "Royal Champion": {
         "role": "Defense-targeting backend flanker to finish Scattershots, Monolith, or Air Defenses.",
         "placement": "backend_flank",
-        "ability_timing": "t=12.0s..20.0s when locked onto backend key defenses (min +2.0s after deploy).",
+        "ability_timing": "t=12.0s..20.0s when locked onto backend key defenses; MUST pop ability before dying (min +2.0s after deploy).",
         "min_ability_delay": 2.0,
     },
     "Minion Prince": {
         "role": "Air support hero with Dark Orb slow/damage sweep across core defenses.",
         "placement": "core_behind",
-        "ability_timing": "t=7.5s..13.0s aligned into dense core defenses behind air push (min +2.0s after deploy).",
+        "ability_timing": "t=7.5s..13.0s aligned into dense core defenses behind air push; MUST pop ability before dying (min +2.0s after deploy).",
         "min_ability_delay": 2.0,
     },
 }
@@ -548,8 +557,8 @@ EQUIPMENT_PLAYBOOK = {
     "Eternal Tome": {
         "hero": "Grand Warden",
         "type": "active",
-        "function": "Grants full invulnerability aura to all troops/Blimp inside GW radius.",
-        "timing": "Pop as main army/Blimp hits TH Giga Bomb, Monolith, Scattershot, or Eagle volley (t=7.5s..12.0s).",
+        "function": "Grants full team immunity aura to all troops, Heroes, and Blimp inside GW radius.",
+        "timing": "Save for heavy multi-defense convergence, TH Giga Bomb, or rescuing troops/Heroes under heavy fire (t=7.5s..12.0s; MUST pop before GW dies).",
         "min_delay": 2.0,
     },
     "Healing Tome": {
@@ -635,41 +644,99 @@ EQUIPMENT_PLAYBOOK = {
 
 SIEGE_PLAYBOOK = {
     "Battle Blimp": {
-        "role": "Flies directly over walls to deliver CC payload onto Town Hall or core.",
+        "role": "Flies straight over walls to Town Hall (Fandom speed 18 / 2.25 tiles/s; immune to Haste/Rage, protected by Warden Tome).",
         "alignment": "Deploy behind main push/Warden on an outer P1..P16 point aligned straight through TH zone.",
-        "pop_timing": "Schedule `siege_pop` >= deploy_t + 3.0s (typically t=6.5s..10.5s) right over TH/core before Sweeper/tornado stalls it.",
+        "pop_timing": "Let Blimp travel all the way to TH/core (`siege_pop` >= deploy_t + 6.0s synced to TH ETA, typically t=9.0s..13.5s); NEVER pop early at edge.",
+        "speed": 18,
+        "allow_manual_pop": True,
+        "min_pop_delay": 6.0,
+    },
+    "Wall Wrecker": {
+        "role": "Ground ram driving straight to Town Hall breaking walls (Fandom speed 12 / 1.50 tiles/s; immune to spells).",
+        "alignment": "Deploy behind tanks/Golems on outer P1..P16 aligned toward TH.",
+        "pop_timing": "Let it drive and break walls naturally; NEVER pop early (auto-pops at TH or when destroyed).",
+        "speed": 12,
+        "allow_manual_pop": False,
+        "min_pop_delay": 10.0,
     },
     "Log Launcher": {
-        "role": "Ground wall-breaker that opens a straight lane to the Town Hall while chipping defenses.",
+        "role": "Slow ground siege firing piercing logs through 3-4 wall layers toward TH (Fandom speed 5 / 0.70 tiles/s; immune to spells).",
         "alignment": "Deploy on outer P1..P16 aligned along the axis from entry through Eagle/Inferno to TH.",
-        "pop_timing": "Usually rides until broken; optional `siege_pop` >= deploy_t + 5.0s if payload is needed early in core.",
+        "pop_timing": "NEVER pop early - let it fire logs for its full lifetime to open the base.",
+        "speed": 5,
+        "allow_manual_pop": False,
+        "min_pop_delay": 14.0,
     },
     "Stone Slammer": {
-        "role": "High-HP air tank that destroys defenses with splash drops.",
+        "role": "High-HP air tank targeting defenses with splash bombs (Fandom speed 16 / 2.00 tiles/s; immune to spells).",
         "alignment": "Deploy on outer P1..P16 on the flank or with air push toward Air Defense/Scattershot.",
-        "pop_timing": "Let tank defenses; optional `siege_pop` >= deploy_t + 4.0s over dense defense cluster.",
+        "pop_timing": "Let it tank and destroy defenses naturally; NEVER pop early.",
+        "speed": 16,
+        "allow_manual_pop": False,
+        "min_pop_delay": 10.0,
     },
     "Flame Flinger": {
-        "role": "Long-range siege artillery that clears an entire outer quadrant solo.",
-        "alignment": "Deploy early (t=0.0s..2.0s) on a safe outer P1..P16 corner out of X-Bow/Mortar range.",
-        "pop_timing": "Rarely popped early; only `siege_pop` >= deploy_t + 6.0s if needed for cleanup.",
+        "role": "Long-range siege artillery (11-tile range, Fandom speed 6 / 0.90 tiles/s) clearing an outer quadrant solo.",
+        "alignment": "Deploy early (t=0.0s..1.5s) on a safe outer P1..P16 corner out of X-Bow/Mortar range.",
+        "pop_timing": "NEVER pop manually - let it bombard for 45-60s until natural release.",
+        "speed": 6,
+        "allow_manual_pop": False,
+        "min_pop_delay": 20.0,
     },
     "Siege Barracks": {
-        "role": "Spawns PEKKA + Wizards to carve a wide funnel on one corner.",
-        "alignment": "Deploy early (t=0.5s..2.5s) on an outer P1..P16 flank corner opposite King/Queen.",
-        "pop_timing": "No manual pop needed (auto-expires after spawning).",
+        "role": "Stationary spawner (Fandom speed 0) deploying PEKKA + Wizards over 30s to carve a wide funnel.",
+        "alignment": "Deploy early (t=0.0s..2.0s) on an outer P1..P16 flank corner opposite King/Queen.",
+        "pop_timing": "NEVER pop manually - auto-releases CC troops after finishing spawns.",
+        "speed": 0,
+        "allow_manual_pop": False,
+        "min_pop_delay": 25.0,
     },
     "Battle Drill": {
-        "role": "Burrows underground dodging damage and stuns defenses on emergence.",
+        "role": "Fast burrowing siege (Fandom speed 24 / 3.00 tiles/s) dodging fire underground and stunning defenses on emerge.",
         "alignment": "Deploy on outer flank P1..P16 alongside Royal Champion or Ground Smash to stun Infernos/Scattershots.",
-        "pop_timing": "Let burrow deep to stun backend threats; optional `siege_pop` >= deploy_t + 4.0s over core defense.",
+        "pop_timing": "Let it burrow and stun backend defenses naturally; NEVER pop early.",
+        "speed": 24,
+        "allow_manual_pop": False,
+        "min_pop_delay": 10.0,
     },
     "Troop Launcher": {
-        "role": "Stationary artillery launching reinforcement barrels of troops directly into the core push.",
+        "role": "Stationary catapult (Fandom speed 0) launching reinforcement troop barrels onto advancing core troops.",
         "alignment": "Deploy on safe outer P1..P16 directly behind main push (away from Mortars/X-Bows) to reinforce frontline.",
-        "pop_timing": "Auto-launches troop barrels over time; rarely popped early (`siege_pop` >= deploy_t + 6.0s only if needed).",
+        "pop_timing": "NEVER pop manually - let it launch all reinforcement barrels over its full lifetime.",
+        "speed": 0,
+        "allow_manual_pop": False,
+        "min_pop_delay": 25.0,
     },
 }
+
+
+def get_siege_pop_policy(unit_name: str) -> dict:
+    """Return Fandom-accurate pop policy (`allow_manual_pop`, `min_pop_delay`, `speed`) for a Siege Machine."""
+    low = str(unit_name or "").strip().lower()
+    if "blimp" in low:
+        info = SIEGE_PLAYBOOK["Battle Blimp"]
+    elif "wrecker" in low:
+        info = SIEGE_PLAYBOOK["Wall Wrecker"]
+    elif "log" in low:
+        info = SIEGE_PLAYBOOK["Log Launcher"]
+    elif "slammer" in low:
+        info = SIEGE_PLAYBOOK["Stone Slammer"]
+    elif "flinger" in low:
+        info = SIEGE_PLAYBOOK["Flame Flinger"]
+    elif "barracks" in low:
+        info = SIEGE_PLAYBOOK["Siege Barracks"]
+    elif "drill" in low:
+        info = SIEGE_PLAYBOOK["Battle Drill"]
+    elif "launcher" in low:
+        info = SIEGE_PLAYBOOK["Troop Launcher"]
+    else:
+        # Unknown / Auto Siege: assume travel-time protection (never pop immediately!)
+        return {"allow_manual_pop": False, "min_pop_delay": 8.0, "speed": 16}
+    return {
+        "allow_manual_pop": bool(info.get("allow_manual_pop", False)),
+        "min_pop_delay": float(info.get("min_pop_delay", 8.0)),
+        "speed": int(info.get("speed", 16)),
+    }
 
 _STACKABLE_KEYS = ("lightning", "zap", "earthquake", "quake")
 _STAGGER_SINGLE_KEYS = (
@@ -684,6 +751,10 @@ _STAGGER_SINGLE_KEYS = (
     "revive",
     "ice block",
     "iceblock",
+    "totem",
+    "wall spell",
+    "spell tembok",
+    "tembok",
 )
 
 _SHORT_ALIASES = {
@@ -696,6 +767,13 @@ _SHORT_ALIASES = {
     "og": "Overgrowth",
     "iceblock": "Ice Block",
     "ice block": "Ice Block",
+    "ice block spell": "Ice Block",
+    "totem": "Totem",
+    "totem spell": "Totem",
+    "totem_spell": "Totem",
+    "wall spell": "Totem",
+    "spell tembok": "Totem",
+    "tembok": "Totem",
     # Heroes
     "bk": "Barbarian King",
     "king": "Barbarian King",
@@ -708,6 +786,8 @@ _SHORT_ALIASES = {
     "mp": "Minion Prince",
     # Sieges
     "blimp": "Battle Blimp",
+    "wrecker": "Wall Wrecker",
+    "ww": "Wall Wrecker",
     "ll": "Log Launcher",
     "slammer": "Stone Slammer",
     "ff": "Flame Flinger",
@@ -1008,10 +1088,10 @@ def classify_spell_behavior(unit_name: str) -> str:
 
     Returns:
       - `"stackable"` for Lightning / Earthquake
-      - `"stagger_single"` for Freeze / Invisibility / Overgrowth / Poison / Skeleton / Jump / Recall / Revive / Ice Block
+      - `"stagger_single"` for Freeze / Invisibility / Overgrowth / Poison / Skeleton / Jump / Recall / Revive / Ice Block / Totem
       - `"spread_wave"` for Haste / Rage / Heal / Clone / Bat / generic Spell
     """
-    low = str(unit_name or "").strip().lower()
+    low = _normalize_lookup(unit_name)
     if any(k in low for k in _STACKABLE_KEYS) or low == "eq":
         return "stackable"
     if any(k in low for k in _STAGGER_SINGLE_KEYS):
@@ -1087,7 +1167,7 @@ def build_army_tactical_brief(slots, slot_limit=None) -> str:
         "- Troops/Siege/CC/Heroes ONLY on outer GREEN points (P1..P16) outside crimson Red-Area; NEVER on inner Z1..Z9/D1..Dn."
     )
     lines.append(
-        "- Spells ignore Red Area and MUST target inner AMBER zones (Z1..Z9) or pinned YOLO targets (D1..Dn)."
+        "- Spells ignore Red Area and MUST target inner AMBER zones (Z1..Z9) or pinned YOLO targets (D1..Dn); inner TB spells (Totem, Ice Block) NEVER drop outside on perimeter grass (P1..P16)."
     )
 
     # 2. Pro Army Archetype
@@ -1116,12 +1196,12 @@ def build_army_tactical_brief(slots, slot_limit=None) -> str:
         for sp in active_spells:
             info = SPELL_PLAYBOOK[sp]
             lines.append(
-                f"- {sp} [{info['behavior']}]: {info['timing']} | {info['stacking']}"
+                f"- {sp} [{info['behavior']}]: {info['timing']} | Target: {info['target']} | {info['stacking']}"
             )
         if has_auto_spell:
             lines.append(
-                "- Auto Spells: Zap/EQ stack t=0.0s; Freeze/Invis/Overgrowth/Poison/Skeleton/Jump/Recall/Revive(t>=12s)/Ice Block "
-                "qty=1 spaced 4.5s; Haste/Rage/Heal/Clone spread in waves across distinct Z1..Z9."
+                "- Auto Spells: Zap/EQ stack t=0.0s; Totem/Ice Block (inner TB) qty=1 spaced 4.5s strictly INSIDE on heavy defenses/advancing core troops (NEVER outside); "
+                "Freeze/Invis/Overgrowth/Poison/Skeleton/Jump/Recall/Revive(t>=12s) qty=1 spaced 4.5s; Haste/Rage/Heal/Clone spread in waves across distinct Z1..Z9."
             )
         lines.append(f"- {SPELL_VISUAL_CUES}")
     elif has_auto_troop or has_auto_hero or has_auto_siege:
@@ -1137,8 +1217,8 @@ def build_army_tactical_brief(slots, slot_limit=None) -> str:
             )
         if has_auto_hero:
             lines.append(
-                "- Auto/Other Heroes: BK/AQ flank (P1..P16), GW core_behind (Tome t=7-12s), "
-                "RC/MP backend_flank/core. Schedule `action='ability'` AFTER deploy_t."
+                "- Auto/Other Heroes: BK/AQ flank (P1..P16), GW core_behind (save Eternal Tome for heavy multi-defense convergence/TH Giga Bomb/troop rescue), "
+                "RC/MP backend_flank/core. ALL Heroes MUST schedule `action='ability'` AFTER deploy_t and pop before dying."
             )
 
     # 7. Active Siege Playbook

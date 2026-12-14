@@ -1,4 +1,4 @@
-"""16-Case Human-Like Pro Tactical Benchmark Suite for COC Auto Farm v3.
+"""26-Case Human-Like Pro Tactical Benchmark Suite for COC Auto Farm v3.
 
 Proves end-to-end Clash of Clans tactical intelligence across:
   - Army archetype detection & choreography (Hydra, GoWiPe, Blimp Clone, Sneaky, Hybrid)
@@ -106,6 +106,70 @@ def _total_deployed_by_slot(timeline: list) -> dict:
             s = int(st["slot"])
             totals[s] = totals.get(s, 0) + int(st.get("qty", 1))
     return totals
+
+
+def _make_deterministic_battle_frame(
+    base_img: np.ndarray,
+    slot_coords: list,
+    active_indices=(),
+    hero_hp_map=None,
+) -> np.ndarray:
+    """Build a deterministic real-resolution BGR battle frame (std >= 3.0) from `base_img`.
+
+    Paints each calibrated slot card as either vivid active (`idx in active_indices`)
+    or desaturated gray `x0`/dead, and draws exact CoC-style green/red Hero HP bars
+    for `hero_hp_map` (`{slot_idx: hp_fraction}`), making slot/HP tests immune to
+    `temp_screen.png` being overwritten by live emulator runs.
+    """
+    out = base_img.copy()
+    h, w = out.shape[:2]
+    active_set = set(active_indices or ())
+    hp_map = dict(hero_hp_map or {})
+    sx = float(w) / 1280.0
+    sy = float(h) / 720.0
+    card_rx = max(18, int(round(w * 0.020)))
+    card_ry = max(18, int(round(h * 0.036)))
+    bar_rx = max(16, int(round(min(w * 0.028, h * 0.052))))
+
+    for idx, (cx, cy) in enumerate(slot_coords):
+        nat_x = int(round(float(cx) * sx))
+        nat_y = int(round(float(cy) * sy))
+
+        # 1. Paint slot portrait interior: vivid saturated (active) vs textured gray (depleted/dead)
+        # Note: _is_slot_depleted requires patch.std() >= 3.0, so depleted gray uses two-tone grayscale (std ~20)
+        px0 = max(0, nat_x - card_rx)
+        px1 = min(w, nat_x + card_rx)
+        py0 = max(0, nat_y - card_ry)
+        py1 = min(h, nat_y + card_ry)
+        mid_y = (py0 + py1) // 2
+        if idx in active_set:
+            out[py0:mid_y, px0:px1] = (215, 130, 30)   # vivid blue-cyan top
+            out[mid_y:py1, px0:px1] = (40, 175, 235)   # vivid gold-orange bottom
+        else:
+            out[py0:mid_y, px0:px1] = (72, 72, 72)     # textured grayscale top (sat=0, std>=3)
+            out[mid_y:py1, px0:px1] = (118, 118, 118)  # textured grayscale bottom
+
+        # 2. Clear HP bar search band above the slot so random live pixels never bleed in
+        bx0 = max(0, nat_x - bar_rx - 4)
+        bx1 = min(w, nat_x + bar_rx + 5)
+        by0 = max(0, int(round(nat_y - h * 0.140)))
+        by1 = min(h, int(round(nat_y - h * 0.038)))
+        out[by0:by1, bx0:bx1] = (55, 65, 50)
+
+        # 3. Paint exact CoC Hero HP bar if requested (full bar_rx span so read_hero_hp_ratio matches frac)
+        if idx in hp_map and hp_map[idx] is not None:
+            frac = max(0.0, min(1.0, float(hp_map[idx])))
+            gx0 = max(0, nat_x - bar_rx)
+            gx1 = min(w, nat_x + bar_rx)
+            gy0 = max(0, int(round(nat_y - h * 0.095)))
+            gy1 = min(h, gy0 + max(8, int(round(h * 0.012))))
+            bar_w = max(10, gx1 - gx0)
+            fill_w = max(3, int(round(bar_w * frac))) if frac > 0.0 else 0
+            out[gy0:gy1, gx0:gx1] = (28, 28, 28)       # dark empty track
+            if fill_w > 0:
+                color = (40, 215, 50) if frac > 0.50 else (20, 25, 225)
+                out[gy0:gy1, gx0 : gx0 + fill_w] = color
+    return out
 
 
 class TestAIProTacticalCases(unittest.TestCase):
@@ -819,14 +883,20 @@ class TestAIProTacticalCases(unittest.TestCase):
         from army_scanner import read_hero_hp_ratio
         from attack_logic import AttackLogic
 
-        # A. Real temp_screen.png HP bars: AQ(S3)/BK(S4)/GW(S5) live 1.0, undeployed RC(S6) None, non-Heroes None
-        self.assertEqual(read_hero_hp_ratio(self.temp_img, self.cal_slot_coords[2]), 1.0)
-        self.assertEqual(read_hero_hp_ratio(self.temp_img, self.cal_slot_coords[3]), 1.0)
-        self.assertEqual(read_hero_hp_ratio(self.temp_img, self.cal_slot_coords[4]), 1.0)
-        self.assertIsNone(read_hero_hp_ratio(self.temp_img, self.cal_slot_coords[5]))
+        # A. Deterministic battle frame: AQ(S3)/BK(S4)/GW(S5) live 1.0, undeployed RC(S6) None, non-Heroes None
+        det_full = _make_deterministic_battle_frame(
+            self.temp_img,
+            self.cal_slot_coords,
+            active_indices=(2, 3, 4, 5, 6, 7),
+            hero_hp_map={2: 1.0, 3: 1.0, 4: 1.0},
+        )
+        self.assertEqual(read_hero_hp_ratio(det_full, self.cal_slot_coords[2]), 1.0)
+        self.assertEqual(read_hero_hp_ratio(det_full, self.cal_slot_coords[3]), 1.0)
+        self.assertEqual(read_hero_hp_ratio(det_full, self.cal_slot_coords[4]), 1.0)
+        self.assertIsNone(read_hero_hp_ratio(det_full, self.cal_slot_coords[5]))
         for non_hero_idx in (0, 1, 6, 7):
             self.assertIsNone(
-                read_hero_hp_ratio(self.temp_img, self.cal_slot_coords[non_hero_idx]),
+                read_hero_hp_ratio(det_full, self.cal_slot_coords[non_hero_idx]),
                 f"Non-hero slot S{non_hero_idx + 1} should return None",
             )
 
@@ -838,32 +908,14 @@ class TestAIProTacticalCases(unittest.TestCase):
         self.assertIsNone(read_hero_hp_ratio(self.real_battle_img, (480, 655)))  # BK dead
         self.assertIsNone(read_hero_hp_ratio(self.real_battle_img, (640, 655)))  # RC dead
 
-        # C. Paint AQ's HP bar on a copy of temp_screen.png to 30% red + 70% dark track
-        mod_img = self.temp_img.copy()
-        h, w = mod_img.shape[:2]
+        # C. Paint AQ's HP bar to 30% red + 70% dark track while BK & GW stay 100% green
         aq_cx, aq_cy = self.cal_slot_coords[2]
-        nat_x = aq_cx * (float(w) / 1280.0)
-        nat_y = aq_cy * (float(h) / 720.0)
-        rx = max(16, int(round(min(w * 0.028, h * 0.052))))
-        x0, x1 = max(0, int(round(nat_x)) - rx), min(w, int(round(nat_x)) + rx + 1)
-        y0, y1 = max(0, int(round(nat_y - h * 0.135))), min(h, int(round(nat_y - h * 0.040)))
-        band = mod_img[y0:y1, x0:x1]
-        hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
-        green_mask = (
-            (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 85) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 90)
-        ).astype(np.uint8)
-        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(green_mask, connectivity=8)
-        bar_box = None
-        for i in range(1, n_lbl):
-            lx, ly, lw, lh, _ = [int(v) for v in stats[i]]
-            if lw >= 30 and lh <= 25:
-                bar_box = (x0 + lx, y0 + ly, x0 + lx + lw, y0 + ly + lh)
-                break
-        self.assertIsNotNone(bar_box, "Failed to locate AQ green HP bar component on temp_screen.png")
-        gx0, gy0, gx1, gy1 = bar_box
-        red_w = max(4, int(round((gx1 - gx0) * 0.30)))
-        mod_img[gy0:gy1, gx0 : gx0 + red_w] = (20, 25, 225)       # vivid red 30%
-        mod_img[gy0:gy1, gx0 + red_w : gx1] = (28, 28, 28)        # dark empty track 70%
+        mod_img = _make_deterministic_battle_frame(
+            self.temp_img,
+            self.cal_slot_coords,
+            active_indices=(2, 3, 4, 5, 6, 7),
+            hero_hp_map={2: 0.30, 3: 1.0, 4: 1.0},
+        )
 
         low_hp = read_hero_hp_ratio(mod_img, self.cal_slot_coords[2])
         self.assertIsNotNone(low_hp)
@@ -921,7 +973,13 @@ class TestAIProTacticalCases(unittest.TestCase):
         raw_crop_w = crop_x1 - crop_x0
         scaled_crop_h = int(round(raw_crop_h * (float(DEFAULT_MAX_WIDTH) / float(raw_crop_w))))
 
-        res = crop_annotated_army_bar(self.temp_img, slot_coords=self.cal_slot_coords)
+        det_bar_img = _make_deterministic_battle_frame(
+            self.temp_img,
+            self.cal_slot_coords,
+            active_indices=(2, 3, 4, 5, 6, 7),
+            hero_hp_map={2: 1.0, 3: 1.0, 4: 1.0},
+        )
+        res = crop_annotated_army_bar(det_bar_img, slot_coords=self.cal_slot_coords)
         bar_bgr = res["bar_bgr"]
         self.assertIsNotNone(bar_bgr)
         self.assertEqual(bar_bgr.shape[0], scaled_crop_h + FOOTER_HEIGHT)
@@ -1153,12 +1211,16 @@ class TestAIProTacticalCases(unittest.TestCase):
         self.assertEqual(len(minion_steps), 1)
         self.assertGreaterEqual(minion_steps[0]["t"], 15.0, "Cleanup Minion wave should stay late")
 
-        # Part B: AttackLogic post-deploy leftover flush on a real active vs depleted screenshot
-        # On temp_screen.png: cal_slot_coords[0] is gray x0 (depleted), cal_slot_coords[6] is vivid active!
+        # Part B: AttackLogic post-deploy leftover flush on a deterministic active vs depleted frame
+        det_flush_img = _make_deterministic_battle_frame(
+            self.temp_img,
+            self.cal_slot_coords,
+            active_indices=(6,),
+        )
         adb = MagicMock()
         click_log = []
         adb.click_canonical.side_effect = lambda x, y, **kw: click_log.append((x, y))
-        adb.capture_screen.return_value = self.temp_img
+        adb.capture_screen.return_value = det_flush_img
         ui = MagicMock()
         ui.bot_running = True
         ui.logs = []
@@ -1242,38 +1304,14 @@ class TestAIProTacticalCases(unittest.TestCase):
         self.assertGreaterEqual(rc_dep[0]["t"], 7.0, f"RC should delay backend flank: {rc_dep[0]}")
         self.assertIn(rc_dep[0]["points"][0], ("P5", "P8"))
 
-        # Part B: Helper to paint a hero's HP bar on temp_screen.png to an exact fraction
-        def _paint_hero_bar(img_bgr, canon_xy, frac):
-            out = img_bgr.copy()
-            h, w = out.shape[:2]
-            cx, cy = canon_xy
-            nat_x = cx * (float(w) / 1280.0)
-            nat_y = cy * (float(h) / 720.0)
-            rx = max(16, int(round(min(w * 0.028, h * 0.052))))
-            x0, x1 = max(0, int(round(nat_x)) - rx), min(w, int(round(nat_x)) + rx + 1)
-            y0, y1 = max(0, int(round(nat_y - h * 0.135))), min(h, int(round(nat_y - h * 0.040)))
-            band = out[y0:y1, x0:x1]
-            hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
-            green_mask = (
-                (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 85) & (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 90)
-            ).astype(np.uint8)
-            n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(green_mask, connectivity=8)
-            bar_box = None
-            for i in range(1, n_lbl):
-                lx, ly, lw, lh, _ = [int(v) for v in stats[i]]
-                if lw >= 30 and lh <= 25:
-                    bar_box = (x0 + lx, y0 + ly, x0 + lx + lw, y0 + ly + lh)
-                    break
-            self.assertIsNotNone(bar_box, f"Failed to locate green HP bar at {canon_xy}")
-            gx0, gy0, gx1, gy1 = bar_box
-            fill_w = max(3, int(round((gx1 - gx0) * frac)))
-            out[gy0:gy1, gx0 : gx0 + fill_w] = (20, 25, 225)
-            out[gy0:gy1, gx0 + fill_w : gx1] = (28, 28, 28)
-            return out
-
-        # Paint both BK (idx 3) and GW (idx 4) to 35% HP -> BK MUST rescue (<=0.42), GW MUST hold (>0.24)!
-        img_35 = _paint_hero_bar(self.temp_img, self.cal_slot_coords[3], 0.35)
-        img_35 = _paint_hero_bar(img_35, self.cal_slot_coords[4], 0.35)
+        # Part B: Deterministic battle frame with BK (idx 3) and GW (idx 4) at 35% HP
+        # -> BK MUST rescue (<=0.48), GW MUST hold (>0.24, and only 1 other hero hurt < 2)!
+        img_35 = _make_deterministic_battle_frame(
+            self.temp_img,
+            self.cal_slot_coords,
+            active_indices=(3, 4),
+            hero_hp_map={3: 0.35, 4: 0.35},
+        )
         bk_hp = read_hero_hp_ratio(img_35, self.cal_slot_coords[3])
         gw_hp = read_hero_hp_ratio(img_35, self.cal_slot_coords[4])
         self.assertIsNotNone(bk_hp)
@@ -1301,7 +1339,12 @@ class TestAIProTacticalCases(unittest.TestCase):
         self.assertEqual(activated, {3}, f"GW Eternal Tome must be held at 35% HP, activated={activated}")
 
         # Now drop GW to critical 18% HP (<= 0.24) -> GW MUST rescue immediately!
-        img_18 = _paint_hero_bar(self.temp_img, self.cal_slot_coords[4], 0.18)
+        img_18 = _make_deterministic_battle_frame(
+            self.temp_img,
+            self.cal_slot_coords,
+            active_indices=(3, 4),
+            hero_hp_map={3: 0.35, 4: 0.18},
+        )
         gw_crit = read_hero_hp_ratio(img_18, self.cal_slot_coords[4])
         self.assertIsNotNone(gw_crit)
         self.assertLessEqual(gw_crit, 0.24)
@@ -1470,6 +1513,594 @@ class TestAIProTacticalCases(unittest.TestCase):
         self.assertEqual(recovered["source"], "llm")
         self.assertEqual(recovered["error"], "")
         self.assertTrue(recovered.get("tactical_call"))
+
+    # ------------------------------------------------------------------
+    # Case 23: Totem Spell ("spell tembok / TB") & Ice Block Encyclopedia + Inner Defense Placement
+    # ------------------------------------------------------------------
+    def test_case_23_totem_and_ice_block_encyclopedia_and_inner_defense_placement(self):
+        from ai_strategist import (
+            AI_UNIT_PRESETS,
+            ensure_army_completeness,
+            validate_and_normalize_plan,
+        )
+        from base_analyzer import OUTER_POINT_IDS, build_local_funnel_plan
+        from coc_knowledge import (
+            SPELL_PLAYBOOK,
+            SPELL_VISUAL_CUES,
+            classify_spell_behavior,
+            get_item_knowledge,
+        )
+
+        # A. Encyclopedia, aliases, presets, visual cues, and stagger_single classification
+        self.assertIn("Totem", SPELL_PLAYBOOK)
+        self.assertIn("Ice Block", SPELL_PLAYBOOK)
+        self.assertIn("Totem", AI_UNIT_PRESETS)
+        self.assertIn("totem", SPELL_VISUAL_CUES.lower())
+        self.assertIn("ice block", SPELL_VISUAL_CUES.lower())
+
+        for alias in ("totem", "totem_spell", "totem spell", "wall spell", "spell tembok", "tembok"):
+            info = get_item_knowledge(alias)
+            self.assertIsNotNone(info, f"Missing Totem alias {alias!r}")
+            self.assertEqual(info["name"], "Totem")
+            self.assertEqual(info["category"], "spell")
+            self.assertEqual(info["data"]["behavior"], "stagger_single")
+
+        ib_info = get_item_knowledge("ice block")
+        self.assertIsNotNone(ib_info)
+        self.assertEqual(ib_info["name"], "Ice Block")
+        self.assertEqual(ib_info["data"]["behavior"], "stagger_single")
+
+        self.assertEqual(classify_spell_behavior("Totem"), "stagger_single")
+        self.assertEqual(classify_spell_behavior("totem_spell"), "stagger_single")
+        self.assertEqual(classify_spell_behavior("Ice Block"), "stagger_single")
+
+        # B. Planner & Validator strictly place Totem & Ice Block INSIDE on heavy defenses (D1..Dn/core),
+        # NEVER outside on P1..P16 or empty corners, even when LLM hallucinates outer P-points!
+        yolo_dets = [
+            {"marker": "D1", "class": "monolith", "zone": "Z5", "canon_center": (650, 325), "priority": 95, "conf": 0.93},
+            {"marker": "D2", "class": "air_defense", "zone": "Z2", "canon_center": (815, 245), "priority": 82, "conf": 0.90},
+            {"marker": "D3", "class": "inferno", "zone": "Z6", "canon_center": (790, 420), "priority": 88, "conf": 0.89},
+        ]
+        bm = _make_synthetic_base_map(yolo_detections=yolo_dets)
+        outer_set = set(OUTER_POINT_IDS)
+        slots = [
+            {"type": "Troops", "qty": "12", "ai_unit": "Dragon"},
+            {"type": "Spells", "qty": "3", "ai_unit": "Totem"},
+            {"type": "Spells", "qty": "2", "ai_unit": "Ice Block"},
+        ]
+
+        raw = {
+            "attack_side": "NE",
+            "timeline": [
+                {"t": 0.0, "slot": 1, "action": "deploy", "style": "corners", "points": ["P5", "P8"], "qty": 4},
+                {"t": 2.5, "slot": 1, "action": "deploy", "style": "line", "points": ["P6", "P7"], "qty": 8},
+                # Bad LLM drops: Totem stacked qty=3 at t=0.0 on outer P5/P8, Ice Block on outer P1
+                {"t": 0.0, "slot": 2, "action": "deploy", "points": ["P5", "P8"], "qty": 3, "note": "Bad outer Totem"},
+                {"t": 0.5, "slot": 3, "action": "deploy", "points": ["P1"], "qty": 2, "note": "Bad outer Ice Block"},
+            ],
+        }
+        plan = validate_and_normalize_plan(raw, bm, slots, ensure_complete=True)
+        totem_steps = [s for s in plan["timeline"] if s["slot"] == 2 and s["action"] == "deploy"]
+        ice_steps = [s for s in plan["timeline"] if s["slot"] == 3 and s["action"] == "deploy"]
+
+        self.assertEqual(len(totem_steps), 3, f"Expected 3 staggered Totem waves, got {totem_steps}")
+        self.assertEqual(len(ice_steps), 2, f"Expected 2 staggered Ice Block waves, got {ice_steps}")
+        for st in totem_steps:
+            self.assertEqual(st["qty"], 1)
+            self.assertGreaterEqual(st["t"], 4.5, f"Totem dropped before troops engaged: {st}")
+            for pt in st["points"]:
+                self.assertNotIn(pt, outer_set, f"Totem leaked to outer perimeter {pt}: {st}")
+                self.assertTrue(pt.startswith("D") or pt.startswith("Z"), f"Totem must target D*/Z*: {st}")
+        for a, b in zip(totem_steps, totem_steps[1:]):
+            self.assertAlmostEqual(b["t"] - a["t"], 4.5, delta=0.1)
+
+        for st in ice_steps:
+            self.assertEqual(st["qty"], 1)
+            self.assertGreaterEqual(st["t"], 4.5, f"Ice Block dropped before troops engaged: {st}")
+            for pt in st["points"]:
+                self.assertNotIn(pt, outer_set, f"Ice Block leaked to outer perimeter {pt}: {st}")
+                self.assertTrue(pt.startswith("D") or pt.startswith("Z"), f"Ice Block must target D*/Z*: {st}")
+
+        # C. ensure_army_completeness() on omitted Totem pins heavy YOLO defenses D1..D3
+        partial = {
+            "attack_side": "NE",
+            "selected_points": ["P5", "P6", "P7", "P8"],
+            "timeline": [
+                {"t": 0.0, "slot": 1, "action": "deploy", "style": "corners", "points": ["P5", "P8"], "qty": 4},
+                {"t": 2.5, "slot": 1, "action": "deploy", "style": "line", "points": ["P6", "P7"], "qty": 8},
+            ],
+        }
+        completed = ensure_army_completeness(partial, bm, slots)
+        comp_totem = [s for s in completed["timeline"] if s["slot"] == 2 and s["action"] == "deploy"]
+        self.assertEqual(len(comp_totem), 3)
+        for st in comp_totem:
+            self.assertIn(st["points"][0], ("D1", "D2", "D3"), f"Totem must target heavy YOLO D1..D3: {st}")
+
+        # D. Local funnel plan routes Totem & Ice Block strictly inside (Z*/D*), never P1..P16
+        local_plan = build_local_funnel_plan(bm, slots, include_abilities=True)
+        for st in local_plan["timeline"]:
+            if st["slot"] in (2, 3) and st["action"] == "deploy":
+                for pt in st["points"]:
+                    self.assertNotIn(pt, outer_set, f"Local funnel leaked TB spell to outer {pt}: {st}")
+                    self.assertTrue(pt.startswith("Z") or pt.startswith("D"), f"Expected inner Z*/D*: {st}")
+
+    # ------------------------------------------------------------------
+    # Case 24: Never Click Gray/Dead Hero Ability + All Deployed Heroes Auto-Abilities
+    # ------------------------------------------------------------------
+    def test_case_24_never_click_gray_hero_slot_and_all_heroes_auto_abilities(self):
+        from ai_strategist import ensure_army_completeness
+        from attack_logic import AttackLogic
+        from base_analyzer import build_local_funnel_plan
+
+        # Part A: _is_hero_ability_available() skips gray/dead Hero slots without clicking
+        # Paint slot 0 as gray/dead (depleted) and slot 3 as vivid active
+        det_img = _make_deterministic_battle_frame(
+            self.temp_img,
+            self.cal_slot_coords,
+            active_indices=(3,),
+            hero_hp_map={3: 0.85},
+        )
+        adb = MagicMock()
+        clicked = []
+        adb.click_canonical.side_effect = lambda x, y, **kw: clicked.append((x, y))
+        adb.capture_screen.return_value = det_img
+        ui = MagicMock()
+        ui.bot_running = True
+        ui.logs = []
+        ui.log.side_effect = lambda msg: ui.logs.append(msg)
+
+        logic = AttackLogic(adb, coords={"slot_coords": self.cal_slot_coords})
+        self.assertFalse(
+            logic._is_hero_ability_available(det_img, self.cal_slot_coords[0]),
+            "Gray/dead Hero slot must report unavailable (False)",
+        )
+        self.assertTrue(
+            logic._is_hero_ability_available(det_img, self.cal_slot_coords[3]),
+            "Vivid living Hero slot must report available (True)",
+        )
+        self.assertTrue(
+            logic._is_hero_ability_available(None, self.cal_slot_coords[0]),
+            "None/mock screenshot must keep returning True for mock unit tests",
+        )
+
+        # Calling _trigger_hero_abilities() on gray/dead slot 0 MUST NOT click!
+        activated = set()
+        with patch("time.sleep", return_value=None):
+            ok = logic._trigger_hero_abilities(
+                [(0, {"type": "Hero", "ai_unit": "Barbarian King"})],
+                ui,
+                screen=det_img,
+                activated_ability_slots=activated,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(clicked, [], f"Must NEVER click gray/dead Hero slot, got clicks={clicked}")
+        self.assertIn(0, activated, "Skipped gray/dead Hero must be marked in activated_ability_slots")
+        self.assertTrue(
+            any("sudah abu/mati/ability terpakai, skip klik" in m for m in ui.logs),
+            f"Expected skip-gray-hero log, got {ui.logs}",
+        )
+
+        # Also verify deploy_ai_timeline() skips an 'ability' step when the Hero slot is gray/dead
+        ui2 = MagicMock()
+        ui2.bot_running = True
+        ui2.logs = []
+        ui2.log.side_effect = lambda msg: ui2.logs.append(msg)
+        clicked2 = []
+        adb2 = MagicMock()
+        adb2.click_canonical.side_effect = lambda x, y, **kw: clicked2.append((x, y))
+        adb2.capture_screen.return_value = det_img
+        eye = MagicMock()
+        eye.find_template.return_value = None
+        eye.detect_screen.return_value = "return_home"
+        logic2 = AttackLogic(adb2, coords={"slot_coords": self.cal_slot_coords})
+        bm = _make_synthetic_base_map()
+        gray_plan = {
+            "source": "llm",
+            "attack_side": "NE",
+            "analysis": "Gray hero ability skip test",
+            "base_map": bm,
+            "timeline": [
+                {"t": 0.0, "slot": 1, "action": "ability", "points": [], "qty": 1, "note": "Dead BK ability"},
+            ],
+        }
+        target_cfg = {
+            "slots": [{"type": "Hero", "qty": "1", "ai_unit": "Barbarian King"}],
+            "surrender_time": 0,
+            "ability_time": 0,
+            "reward_mode": "random",
+        }
+        with patch("time.sleep", return_value=None), patch.object(logic2, "_run_phase4_monitoring", return_value=True):
+            logic2.deploy_ai_timeline(gray_plan, target_cfg, eye, ui2)
+        self.assertEqual(clicked2, [], f"Timeline must NOT click gray/dead Hero ability slot, got {clicked2}")
+        self.assertTrue(
+            any("sudah abu/mati/ability terpakai, skip klik" in m for m in ui2.logs),
+            f"Expected timeline gray-hero skip log, got {ui2.logs}",
+        )
+
+        # Part B: ALL 5 deployed Heroes (BK, AQ, GW, RC, MP) auto-receive smart ability steps
+        slots_all_heroes = [
+            {"type": "Troops", "qty": "10", "ai_unit": "Dragon"},
+            {"type": "Hero", "qty": "1", "ai_unit": "Barbarian King", "equipment": ["Earthquake Boots", "Spiky Ball"]},
+            {"type": "Hero", "qty": "1", "ai_unit": "Archer Queen", "equipment": ["Giant Arrow", "Healer Puppet"]},
+            {"type": "Hero", "qty": "1", "ai_unit": "Grand Warden", "equipment": ["Eternal Tome", "Healing Tome"]},
+            {"type": "Hero", "qty": "1", "ai_unit": "Royal Champion"},
+            {"type": "Hero", "qty": "1", "ai_unit": "Minion Prince"},
+        ]
+        partial_plan = {
+            "attack_side": "NE",
+            "selected_points": ["P5", "P6", "P7", "P8"],
+            "timeline": [
+                {"t": 0.0, "slot": 1, "action": "deploy", "style": "corners", "points": ["P5", "P8"], "qty": 2},
+                {"t": 2.5, "slot": 1, "action": "deploy", "style": "line", "points": ["P6", "P7"], "qty": 8},
+            ],
+        }
+        completed = ensure_army_completeness(partial_plan, bm, slots_all_heroes)
+        tl = completed["timeline"]
+        for slot_num in (2, 3, 4, 5, 6):
+            deps = [s for s in tl if s["slot"] == slot_num and s["action"] == "deploy"]
+            abs_ = [s for s in tl if s["slot"] == slot_num and s["action"] == "ability"]
+            self.assertEqual(len(deps), 1, f"Hero slot {slot_num} must be deployed: {deps}")
+            self.assertEqual(len(abs_), 1, f"Hero slot {slot_num} must auto-receive 1 ability step: {abs_}")
+            self.assertEqual(abs_[0]["points"], [])
+            self.assertGreater(abs_[0]["t"], deps[0]["t"])
+
+        # Equipment-aware timing checks
+        bk_dep = next(s for s in tl if s["slot"] == 2 and s["action"] == "deploy")["t"]
+        bk_ab = next(s for s in tl if s["slot"] == 2 and s["action"] == "ability")["t"]
+        aq_dep = next(s for s in tl if s["slot"] == 3 and s["action"] == "deploy")["t"]
+        aq_ab = next(s for s in tl if s["slot"] == 3 and s["action"] == "ability")["t"]
+        gw_dep = next(s for s in tl if s["slot"] == 4 and s["action"] == "deploy")["t"]
+        gw_ab = next(s for s in tl if s["slot"] == 4 and s["action"] == "ability")["t"]
+        self.assertAlmostEqual(bk_ab, bk_dep + 2.5, delta=0.05)
+        self.assertAlmostEqual(aq_ab, aq_dep + 0.8, delta=0.05)
+        self.assertGreaterEqual(gw_ab, max(gw_dep + 7.0, 2.5 + 8.5))
+
+        # Local funnel plan: include_abilities=True schedules all 5 Heroes; default False keeps 0 abilities
+        local_with_ab = build_local_funnel_plan(bm, slots_all_heroes, include_abilities=True)
+        local_ab_slots = {s["slot"] for s in local_with_ab["timeline"] if s["action"] == "ability"}
+        self.assertEqual(local_ab_slots, {2, 3, 4, 5, 6})
+        local_default = build_local_funnel_plan(bm, slots_all_heroes)
+        self.assertEqual(
+            [s for s in local_default["timeline"] if s["action"] == "ability"],
+            [],
+            "Default include_abilities=False must remain backward compatible (0 ability steps)",
+        )
+
+    # ------------------------------------------------------------------
+    # Case 25: Smart Grand Warden Team-Save Pressure Trigger + Phase 4 Continuous Hero Rescue
+    # ------------------------------------------------------------------
+    def test_case_25_warden_team_save_pressure_trigger_and_phase4_hero_rescue(self):
+        from army_scanner import read_hero_hp_ratio
+        from attack_logic import AttackLogic
+
+        # Part A: Smart GW Team-Save when >= 2 OTHER living Heroes drop < 78% HP simultaneously
+        # BK (idx 2) = 65% HP, AQ (idx 3) = 68% HP (both > 48% individual rescue, both < 78% team pressure),
+        # GW (idx 4) = 95% HP (healthy!)
+        img_pressure = _make_deterministic_battle_frame(
+            self.temp_img,
+            self.cal_slot_coords,
+            active_indices=(2, 3, 4),
+            hero_hp_map={2: 0.65, 3: 0.68, 4: 0.95},
+        )
+        bk_hp = read_hero_hp_ratio(img_pressure, self.cal_slot_coords[2])
+        aq_hp = read_hero_hp_ratio(img_pressure, self.cal_slot_coords[3])
+        gw_hp = read_hero_hp_ratio(img_pressure, self.cal_slot_coords[4])
+        self.assertIsNotNone(bk_hp)
+        self.assertIsNotNone(aq_hp)
+        self.assertIsNotNone(gw_hp)
+        self.assertGreater(bk_hp, 0.48)
+        self.assertLess(bk_hp, 0.78)
+        self.assertGreater(aq_hp, 0.48)
+        self.assertLess(aq_hp, 0.78)
+        self.assertGreater(gw_hp, 0.80)
+
+        adb = MagicMock()
+        clicked = []
+        adb.click_canonical.side_effect = lambda x, y, **kw: clicked.append((x, y))
+        ui = MagicMock()
+        ui.bot_running = True
+        ui.logs = []
+        ui.log.side_effect = lambda msg: ui.logs.append(msg)
+
+        logic = AttackLogic(adb, coords={"slot_coords": self.cal_slot_coords})
+        self.assertAlmostEqual(logic.HERO_HP_RESCUE_THRESHOLD, 0.48, delta=0.001)
+        self.assertAlmostEqual(logic.WARDEN_HP_RESCUE_THRESHOLD, 0.24, delta=0.001)
+        deployed_heroes = [
+            (2, {"type": "Hero", "ai_unit": "Barbarian King"}),
+            (3, {"type": "Hero", "ai_unit": "Archer Queen"}),
+            (4, {"type": "Hero", "ai_unit": "Grand Warden"}),
+        ]
+
+        # Too early (battle_elapsed=4.0 < 7.0) -> GW must hold
+        activated = set()
+        with patch("time.sleep", return_value=None):
+            r_early = logic._check_hero_hp_rescue(
+                img_pressure, deployed_heroes, activated, ui, battle_elapsed=4.0
+            )
+        self.assertEqual(r_early, 0, "GW Team-Save must wait until battle_elapsed >= 7.0s")
+        self.assertEqual(activated, set())
+
+        # At battle_elapsed=9.0 (>= 7.0) -> GW pops Eternal Tome to save the army!
+        with patch("time.sleep", return_value=None):
+            r_save = logic._check_hero_hp_rescue(
+                img_pressure, deployed_heroes, activated, ui, battle_elapsed=9.0
+            )
+        self.assertEqual(r_save, 1, "GW must trigger Team-Save when >=2 other Heroes are <78% HP")
+        self.assertEqual(activated, {4}, f"Only GW (idx 4) should pop via Team-Save, got {activated}")
+        self.assertTrue(any("Team-Save" in m for m in ui.logs), f"Expected Team-Save log, got {ui.logs}")
+
+        # Part B: Phase 4 continuous Hero HP rescue at <= 48% (e.g. 45% HP) AND Phase-4 unused-Hero safety net
+        img_45 = _make_deterministic_battle_frame(
+            self.temp_img,
+            self.cal_slot_coords,
+            active_indices=(2, 3),
+            hero_hp_map={2: 0.45, 3: 0.92},
+        )
+        bk_45 = read_hero_hp_ratio(img_45, self.cal_slot_coords[2])
+        self.assertIsNotNone(bk_45)
+        self.assertGreater(bk_45, 0.42)
+        self.assertLessEqual(bk_45, 0.48)
+
+        activated2 = set()
+        ui2 = MagicMock()
+        ui2.bot_running = True
+        ui2.logs = []
+        ui2.log.side_effect = lambda msg: ui2.logs.append(msg)
+        heroes_p4 = [
+            (2, {"type": "Hero", "ai_unit": "Barbarian King"}),
+            (3, {"type": "Hero", "ai_unit": "Archer Queen"}),
+        ]
+        # At elapsed=10.0s: BK at 45% (<= 48%) rescues immediately; healthy AQ (92%) stays un-popped
+        with patch("time.sleep", return_value=None):
+            ok_p4_early = logic._poll_phase4_hero_rescue(img_45, heroes_p4, activated2, ui2, elapsed=10.0)
+        self.assertTrue(ok_p4_early)
+        self.assertEqual(activated2, {2}, f"BK at 45% must rescue (<=48%), AQ at 92% must hold: {activated2}")
+
+        # At elapsed=23.0s (>= 22.0s): Phase-4 Safety Net auto-pops remaining living AQ so no Hero is ignored!
+        with patch("time.sleep", return_value=None):
+            ok_p4_late = logic._poll_phase4_hero_rescue(img_45, heroes_p4, activated2, ui2, elapsed=23.0)
+        self.assertTrue(ok_p4_late)
+        self.assertEqual(activated2, {2, 3}, f"Phase-4 safety net must activate living AQ at >=22s: {activated2}")
+        self.assertTrue(
+            any("Phase-4 Safety Net" in m for m in ui2.logs),
+            f"Expected Phase-4 Safety Net log, got {ui2.logs}",
+        )
+
+    # ------------------------------------------------------------------
+    # Case 26: Full-Army & Spell Sweeper Spends Active Slots Until x0 & Drops Spells Strictly Inside
+    # ------------------------------------------------------------------
+    def test_case_26_full_army_and_spell_sweeper_spends_until_x0_inside_core(self):
+        from attack_logic import AttackLogic
+
+        # Slot 0: already-depleted x0 Troop -> MUST skip
+        # Slot 1: active Troop -> sweeps onto outer P* core_pts, then flips to x0
+        # Slot 2: active Spell -> sweeps strictly INSIDE onto D*/Z* (NEVER P1..P16), then flips to x0
+        # Slot 3: Hero -> ignored by non-Hero sweeper
+        frame_initial = _make_deterministic_battle_frame(
+            self.temp_img, self.cal_slot_coords, active_indices=(1, 2, 3)
+        )
+        frame_troop_done = _make_deterministic_battle_frame(
+            self.temp_img, self.cal_slot_coords, active_indices=(2, 3)
+        )
+        frame_all_done = _make_deterministic_battle_frame(
+            self.temp_img, self.cal_slot_coords, active_indices=(3,)
+        )
+
+        # Sequence of capture_screen calls during _sweep_remaining_active_slots:
+        # 1. initial check (S0 depleted, S1 active -> deploy S1 pass 1)
+        # 2. S1 pass 2 re-check -> S1 now depleted (marks S1 x0, stops S1!)
+        # 3. S2 initial active (same frame_troop_done -> deploy S2 pass 1)
+        # 4. S2 pass 2 re-check -> S2 now depleted (marks S2 x0, stops S2!)
+        capture_seq = [frame_initial, frame_troop_done, frame_all_done, frame_all_done]
+        capture_idx = {"i": 0}
+
+        def _next_screen():
+            idx = min(capture_idx["i"], len(capture_seq) - 1)
+            capture_idx["i"] += 1
+            return capture_seq[idx]
+
+        adb = MagicMock()
+        adb.capture_screen.side_effect = _next_screen
+        slot_select_clicks = []
+        deploy_batches = []
+        adb.click_canonical.side_effect = lambda x, y, **kw: slot_select_clicks.append((x, y))
+        adb.tap_batch_canonical.side_effect = lambda pts, **kw: (deploy_batches.append(list(pts)), True)[1]
+
+        ui = MagicMock()
+        ui.bot_running = True
+        ui.logs = []
+        ui.log.side_effect = lambda msg: ui.logs.append(msg)
+
+        logic = AttackLogic(adb, coords={"slot_coords": self.cal_slot_coords[:4]})
+        bm = _make_synthetic_base_map(
+            yolo_detections=[
+                {"marker": "D1", "class": "monolith", "zone": "Z5", "canon_center": (650, 325), "priority": 95, "conf": 0.93},
+            ]
+        )
+        slots = [
+            {"type": "Troops", "qty": "4", "ai_unit": "Balloon"},
+            {"type": "Troops", "qty": "6", "ai_unit": "Dragon"},
+            {"type": "Spells", "qty": "2", "ai_unit": "Totem"},
+            {"type": "Hero", "qty": "1", "ai_unit": "Grand Warden"},
+        ]
+        depleted = set()
+        with patch("time.sleep", return_value=None):
+            swept = logic._sweep_remaining_active_slots(
+                slots=slots,
+                point_map=bm["points"],
+                attack_side="NE",
+                depleted_slots=depleted,
+                ui=ui,
+            )
+
+        self.assertEqual(swept, 2, f"Expected 2 sweep passes (1 Troop + 1 Spell before x0), got {swept}")
+        self.assertEqual(depleted, {0, 1, 2}, f"All non-Hero slots must end marked depleted: {depleted}")
+
+        # Verify S0 (already x0) and S3 (Hero) were NEVER clicked
+        s0_x, s0_y = self.cal_slot_coords[0]
+        s3_x, s3_y = self.cal_slot_coords[3]
+        self.assertFalse(
+            any(abs(x - s0_x) <= 8 and abs(y - s0_y) <= 8 for x, y in slot_select_clicks),
+            f"Already-depleted x0 slot S1 must be skipped: {slot_select_clicks}",
+        )
+        self.assertFalse(
+            any(abs(x - s3_x) <= 8 and abs(y - s3_y) <= 8 for x, y in slot_select_clicks),
+            f"Hero slot S4 must be ignored by non-Hero sweeper: {slot_select_clicks}",
+        )
+
+        # Verify Spell sweep batch landed STRICTLY INSIDE on D*/Z* (near D1=(650,325) or Z5=(640,330)/Z2=(820,240)),
+        # NEVER on outer NE perimeter P5..P8!
+        self.assertEqual(len(deploy_batches), 2, f"Expected 2 deploy batches (Troop + Spell), got {deploy_batches}")
+        spell_batch = deploy_batches[1]
+        inner_coords = [bm["points"][k] for k in bm["points"] if k.startswith("D") or k.startswith("Z")]
+        outer_coords = [bm["points"][f"P{i}"] for i in range(1, 17)]
+        for sx, sy in spell_batch:
+            min_inner = min(((sx - ix) ** 2 + (sy - iy) ** 2) ** 0.5 for ix, iy in inner_coords)
+            min_outer = min(((sx - ox) ** 2 + (sy - oy) ** 2) ** 0.5 for ox, oy in outer_coords)
+            self.assertLess(
+                min_inner,
+                25.0,
+                f"Swept Spell point {(sx, sy)} did not land on inner D*/Z* (min_inner={min_inner:.1f}px)",
+            )
+            self.assertGreater(
+                min_outer,
+                60.0,
+                f"Swept Spell point {(sx, sy)} landed too close to outer P1..P16 (min_outer={min_outer:.1f}px)",
+            )
+
+        # Guard check: uniform/None mock frame must return 0 safely without touching mock tests
+        adb_mock = MagicMock()
+        adb_mock.capture_screen.return_value = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        logic_mock = AttackLogic(adb_mock, coords={"slot_coords": self.cal_slot_coords[:4]})
+        self.assertEqual(
+            logic_mock._sweep_remaining_active_slots(slots, bm["points"], "NE", set(), ui),
+            0,
+            "Sweeper must be a no-op on uniform/mock frames (std < 3.0)",
+        )
+
+    # ------------------------------------------------------------------
+    # Case 27: Fandom Siege Travel-Time Pop Rules & Zero Premature Blimp Sweep Pop
+    # ------------------------------------------------------------------
+    def test_case_27_siege_fandom_travel_pop_and_never_premature_sweep_pop(self):
+        from ai_strategist import validate_and_normalize_plan
+        from attack_logic import AttackLogic
+        from coc_knowledge import SIEGE_PLAYBOOK, get_siege_pop_policy
+
+        # A. Verify all 8 Fandom Siege Machines exist with accurate speed & pop policy
+        for s_name in (
+            "Battle Blimp",
+            "Wall Wrecker",
+            "Log Launcher",
+            "Stone Slammer",
+            "Flame Flinger",
+            "Siege Barracks",
+            "Battle Drill",
+            "Troop Launcher",
+        ):
+            self.assertIn(s_name, SIEGE_PLAYBOOK)
+        self.assertTrue(get_siege_pop_policy("Battle Blimp")["allow_manual_pop"])
+        self.assertGreaterEqual(get_siege_pop_policy("Battle Blimp")["min_pop_delay"], 6.0)
+        self.assertFalse(get_siege_pop_policy("Log Launcher")["allow_manual_pop"])
+        self.assertGreaterEqual(get_siege_pop_policy("Log Launcher")["min_pop_delay"], 14.0)
+        self.assertFalse(get_siege_pop_policy("Siege Barracks")["allow_manual_pop"])
+        self.assertFalse(get_siege_pop_policy("Flame Flinger")["allow_manual_pop"])
+        self.assertFalse(get_siege_pop_policy("Troop Launcher")["allow_manual_pop"])
+
+        # B. Validator clamps premature Battle Blimp siege_pop (t=5.5s when deployed at 3.5s) to >= 9.5s!
+        bm = _make_synthetic_base_map(
+            yolo_detections=[
+                {"marker": "D1", "class": "town_hall", "zone": "Z5", "canon_center": (640, 330), "priority": 100, "conf": 0.96},
+            ]
+        )
+        slots = [
+            {"type": "Troops", "qty": "8", "ai_unit": "Dragon"},
+            {"type": "Siege", "qty": "1", "ai_unit": "Battle Blimp"},
+        ]
+        raw = {
+            "attack_side": "NE",
+            "timeline": [
+                {"t": 0.0, "slot": 1, "action": "deploy", "style": "corners", "points": ["P5", "P8"], "qty": 2},
+                {"t": 2.5, "slot": 1, "action": "deploy", "style": "line", "points": ["P6", "P7"], "qty": 6},
+                {"t": 3.5, "slot": 2, "action": "deploy", "style": "point", "points": ["P6"], "qty": 1},
+                {"t": 5.0, "slot": 2, "action": "siege_pop", "points": [], "qty": 1, "note": "Too early Blimp pop"},
+            ],
+        }
+        plan = validate_and_normalize_plan(raw, bm, slots, ensure_complete=True)
+        pop_steps = [s for s in plan["timeline"] if s["slot"] == 2 and s["action"] == "siege_pop"]
+        self.assertEqual(len(pop_steps), 1)
+        self.assertGreaterEqual(
+            pop_steps[0]["t"],
+            9.5,
+            f"Battle Blimp popped too early before reaching TH (deploy=3.5 + >=6.0s): {pop_steps[0]}",
+        )
+
+        # C. Sweeper MUST NEVER click an already-deployed Siege slot even though its card stays colored!
+        frame_blimp_colored = _make_deterministic_battle_frame(
+            self.temp_img, self.cal_slot_coords, active_indices=(0,)
+        )
+        adb = MagicMock()
+        adb.capture_screen.return_value = frame_blimp_colored
+        ui = MagicMock()
+        ui.bot_running = True
+        ui.logs = []
+        ui.log.side_effect = lambda msg: ui.logs.append(msg)
+
+        logic = AttackLogic(adb, coords={"slot_coords": self.cal_slot_coords[:2]})
+        siege_only_slots = [{"type": "Siege", "qty": "1", "ai_unit": "Battle Blimp"}]
+        swept = logic._sweep_remaining_active_slots(
+            siege_only_slots,
+            bm["points"],
+            "NE",
+            set(),
+            ui,
+            deployed_siege_slots={0},
+        )
+        self.assertEqual(swept, 0, "Sweeper must NEVER click an already-deployed Battle Blimp slot!")
+        self.assertEqual(adb.click_canonical.call_count, 0)
+
+    # ------------------------------------------------------------------
+    # Case 28: Forward-Only Haste Progression & Red-Area Outward Nudge Recovery
+    # ------------------------------------------------------------------
+    def test_case_28_forward_only_haste_and_red_area_outward_nudge_recovery(self):
+        from ai_strategist import validate_and_normalize_plan
+        from attack_logic import AttackLogic
+
+        bm = _make_synthetic_base_map()
+        slots = [
+            {"type": "Troops", "qty": "10", "ai_unit": "Dragon"},
+            {"type": "Spells", "qty": "8", "ai_unit": "Haste"},
+        ]
+        # LLM omits Haste -> ensure_army_completeness spreads 8x Haste forward-only (NEVER looping back to entry Z2!)
+        raw = {
+            "attack_side": "NE",
+            "timeline": [
+                {"t": 0.0, "slot": 1, "action": "deploy", "style": "corners", "points": ["P5", "P8"], "qty": 2},
+                {"t": 2.5, "slot": 1, "action": "deploy", "style": "line", "points": ["P6", "P7"], "qty": 8},
+            ],
+        }
+        plan = validate_and_normalize_plan(raw, bm, slots, ensure_complete=True)
+        haste_steps = [s for s in plan["timeline"] if s["slot"] == 2 and s["action"] == "deploy"]
+        self.assertEqual(sum(s["qty"] for s in haste_steps), 8)
+        self.assertGreaterEqual(len(haste_steps), 3)
+        # Wave 0 uses entry Z2; later waves (Wave 1+) MUST stay in core/deep core (never recycle entry Z2!)
+        self.assertIn("Z2", haste_steps[0]["points"])
+        for late_hs in haste_steps[1:]:
+            self.assertNotIn(
+                "Z2",
+                late_hs["points"],
+                f"Late Haste wave recycled already-cleared entry Z2: {late_hs}",
+            )
+
+        # Part B: _nudge_point_outward shifts blocked outer points outward away from Z5 & stays y <= 524
+        z5 = (640, 327)
+        for px, py in ((420, 180), (860, 180), (860, 490), (420, 490)):
+            nx, ny = AttackLogic._nudge_point_outward(px, py, z5, dist_px=38.0)
+            old_d = ((px - z5[0]) ** 2 + (py - z5[1]) ** 2) ** 0.5
+            new_d = ((nx - z5[0]) ** 2 + (ny - z5[1]) ** 2) ** 0.5
+            self.assertGreater(new_d, old_d, f"Outward nudge failed to move away from Z5: {(px, py)} -> {(nx, ny)}")
+            self.assertLessEqual(ny, 524, f"Outward nudge entered bottom Hero Equipment strip: {(nx, ny)}")
+            self.assertGreaterEqual(nx, 44)
+            self.assertLessEqual(nx, 1236)
 
 
 if __name__ == "__main__":
