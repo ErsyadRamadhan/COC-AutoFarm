@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 import customtkinter as ctk
+import cv2
 import keyboard
 from PIL import Image, ImageTk
 
@@ -18,6 +19,58 @@ from attack_logic import MAX_CALIB_SLOTS, AttackLogic
 from i18n import normalize_lang, state_label, tr
 from main import BotEngine
 from vision import Vision
+
+try:
+    from ai_strategist import (
+        AI_FALLBACK_MODES,
+        AI_PROVIDERS,
+        AI_UNIT_PRESETS,
+        DEFAULT_AI_MODELS,
+        get_api_key,
+        plan_attack,
+        set_api_key,
+    )
+except ImportError:
+    AI_PROVIDERS = ("gemini", "openrouter", "custom")
+    DEFAULT_AI_MODELS = {
+        "gemini": "gemini-3.5-flash-lite",
+        "openrouter": "google/gemini-2.0-flash-exp:free",
+        "custom": "qwen2.5vl",
+    }
+    AI_FALLBACK_MODES = ("local_funnel", "manual")
+    AI_UNIT_PRESETS = [
+        "Auto", "Dragon", "Balloon", "Electro Dragon", "Baby Dragon",
+        "Lava Hound", "Yeti", "Root Rider", "Barbarian", "Archer",
+        "Super Barbarian", "Sneaky Goblin", "Wall Breaker", "Super Wall Breaker",
+        "Stone Slammer", "Battle Blimp", "Log Launcher", "Flame Flinger",
+        "Barbarian King", "Archer Queen", "Grand Warden", "Royal Champion",
+        "Minion Prince", "Rage Spell", "Freeze Spell", "Lightning Spell",
+        "Heal Spell", "Invisibility Spell", "Overgrowth Spell", "Poison Spell",
+        "Clone Spell",
+    ]
+
+    def get_api_key(_provider: str) -> str:
+        return ""
+
+    def set_api_key(_provider: str, _api_key: str) -> None:
+        return None
+
+    def plan_attack(*_args, **_kwargs) -> dict:
+        raise RuntimeError("ai_strategist module is not available")
+
+try:
+    from base_analyzer import render_annotated_image, render_plan_overlay_image
+except ImportError:
+    def render_annotated_image(img_bgr, _base_map, selected_points=None, timeline=None, max_width=960):
+        return img_bgr
+
+    def render_plan_overlay_image(img_bgr, _base_map, plan=None, max_width=960):
+        return img_bgr
+
+try:
+    from coc_knowledge import HERO_EQUIPMENT_DB
+except ImportError:
+    HERO_EQUIPMENT_DB = {}
 
 # ================= DESIGN TOKENS =================
 # 3-tier neutral dark elevation ladder (never pure #000000)
@@ -55,6 +108,8 @@ C_RED_TXT   = "#F28B82"
 C_CYAN      = "#06B6D4"   # reward calibration & mid-battle reward accent
 C_CYAN_BG   = "#102730"
 C_CYAN_TXT  = "#22D3EE"
+C_AI_ACTIVE = "#0E6073"   # Auto AI active segment fill (6.37:1 WCAG AA with C_TEXT)
+C_AI_ACT_H  = "#12758C"   # Auto AI active hover fill (4.78:1 WCAG AA with C_TEXT)
 
 # Desaturated resource indicators
 GOLD_C      = "#E5B94C"
@@ -77,6 +132,13 @@ HEADER_LOGO_PNG = os.path.join(ASSETS_DIR, "logo_header.png")
 SLOT_TYPES = ["Troops", "Siege", "CC", "Hero", "Spells", "Empty"]
 LOOT_MODES = ["AND", "OR", "TOTAL"]
 REWARD_MODES = ("Focus", "Random")
+ATTACK_MODES = ("manual", "auto_ai")
+AI_PROVIDER_LABELS = {
+    "gemini": "Gemini",
+    "openrouter": "OpenRouter",
+    "custom": "Custom",
+}
+AI_LABEL_TO_PROVIDER = {v.lower(): k for k, v in AI_PROVIDER_LABELS.items()}
 SURRENDER_OPTIONS = ["Off", "40s", "50s", "60s", "70s", "80s", "90s"]
 ABILITY_OPTIONS = ["Off", "10s", "15s", "20s", "25s"]
 RELOAD_OPTIONS = ["Auto", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", "10m", "Off"]
@@ -282,6 +344,32 @@ def _normalize_reward_mode(value) -> str:
     return "Focus"
 
 
+def _normalize_attack_mode(value) -> str:
+    """Normalize localized or raw attack mode to canonical 'manual' or 'auto_ai'."""
+    text = str(value or "").strip().lower().replace(" ", "_")
+    if text in ("auto_ai", "auto", "ai"):
+        return "auto_ai"
+    return "manual"
+
+
+def _normalize_ai_provider(value) -> str:
+    """Normalize provider display label or slug to canonical provider id."""
+    text = str(value or "").strip().lower()
+    if text in AI_PROVIDERS:
+        return text
+    if text in AI_LABEL_TO_PROVIDER:
+        return AI_LABEL_TO_PROVIDER[text]
+    return "gemini"
+
+
+def _normalize_ai_fallback(value) -> str:
+    """Normalize localized or raw AI fallback mode to canonical 'local_funnel' or 'manual'."""
+    text = str(value or "").strip().lower().replace(" ", "_")
+    if text in ("manual", "manual_pattern", "pattern_manual"):
+        return "manual"
+    return "local_funnel"
+
+
 class _Tooltip:
     """Lightweight hover tooltip for icon-only and compact desktop controls."""
 
@@ -390,6 +478,11 @@ class CoCMasterUI(ctk.CTk):
             "reward_mode": "Focus",
             "auto_zoom_out": True,
             "reload_delay": "Auto",
+            "attack_mode": "manual",
+            "ai_provider": "gemini",
+            "ai_model": DEFAULT_AI_MODELS.get("gemini", "gemini-2.5-flash"),
+            "ai_endpoint": "",
+            "ai_fallback": "local_funnel",
         }
         self._stats = {"attacks": 0, "skips": 0, "gold": 0, "elixir": 0, "dark": 0}
         self._engine_state = "IDLE"
@@ -401,6 +494,9 @@ class CoCMasterUI(ctk.CTk):
         self._header_logo_img = None
         self._capturing_picker = False
         self._testing_vision = False
+        self._testing_ai = False
+        self._ai_key_visible = False
+        self._ai_has_preview_result = False
         self._hotkey_handle = None
         self._config_dirty = False
         self._active_tab_key = "farming"
@@ -416,6 +512,20 @@ class CoCMasterUI(ctk.CTk):
         self.lang = normalize_lang(self.config["Settings"].get("language", "id"))
         self._reward_mode = _normalize_reward_mode(
             self.config["Settings"].get("event_reward_mode", "Focus")
+        )
+        self._attack_mode = _normalize_attack_mode(
+            self.config["Settings"].get("attack_mode", "manual")
+        )
+        self._ai_provider = _normalize_ai_provider(
+            self.config["Settings"].get("ai_provider", "gemini")
+        )
+        _default_model = DEFAULT_AI_MODELS.get(self._ai_provider, "gemini-2.5-flash")
+        self._ai_model_init = (
+            (self.config["Settings"].get("ai_model", "") or "").strip() or _default_model
+        )
+        self._ai_endpoint_init = (self.config["Settings"].get("ai_endpoint", "") or "").strip()
+        self._ai_fallback = _normalize_ai_fallback(
+            self.config["Settings"].get("ai_fallback", "local_funnel")
         )
         self.auto_zoom_out_var = ctk.BooleanVar(
             value=_parse_bool_setting(
@@ -448,6 +558,7 @@ class CoCMasterUI(ctk.CTk):
         self._pattern_sel = {}
         self.picker_win = None
         self.calib_win = None
+        self.ai_preview_win = None
         self._picker_scale = 1.0
         self._picker_img_size = (CANON_W, CANON_H)
 
@@ -576,8 +687,9 @@ class CoCMasterUI(ctk.CTk):
         nav.pack(fill="x", padx=18, pady=(12, 8))
 
         self.main_tabs = ctk.CTkSegmentedButton(
-            nav, values=[self._t("tab_farming"), self._t("tab_recorder")],
-            height=32, corner_radius=8, font=(FONT, 11, "bold"),
+            nav,
+            values=[self._t("tab_farming"), self._t("tab_recorder"), self._t("tab_ai")],
+            height=32, corner_radius=8, font=(FONT, 10, "bold"),
             fg_color=C_CARD, selected_color=C_SLATE, selected_hover_color=C_SLATE_H,
             unselected_color=C_CARD, unselected_hover_color=C_INNER,
             text_color=C_TEXT, command=self.switch_main_tab,
@@ -585,8 +697,32 @@ class CoCMasterUI(ctk.CTk):
         self.main_tabs.set(self._t("tab_farming"))
         self.main_tabs.pack(side="left")
 
+        self.attack_mode_wrap = ctk.CTkFrame(
+            nav, fg_color=C_CARD, corner_radius=9, border_width=1,
+            border_color=C_CYAN if self._attack_mode == "auto_ai" else C_BORDER,
+        )
+        self.attack_mode_wrap.pack(side="left", padx=(10, 0))
+        manual_lbl = self._t("mode_manual")
+        auto_ai_lbl = self._t("mode_auto_ai")
+        self.attack_mode_switch = ctk.CTkSegmentedButton(
+            self.attack_mode_wrap,
+            values=[manual_lbl, auto_ai_lbl],
+            height=28, corner_radius=6, font=(FONT, 10, "bold"),
+            fg_color=C_CARD,
+            selected_color=C_AI_ACTIVE if self._attack_mode == "auto_ai" else C_SLATE,
+            selected_hover_color=C_AI_ACT_H if self._attack_mode == "auto_ai" else C_SLATE_H,
+            unselected_color=C_CARD, unselected_hover_color=C_INNER,
+            text_color=C_TEXT,
+            command=self.on_attack_mode_change,
+        )
+        self.attack_mode_switch.set(
+            auto_ai_lbl if self._attack_mode == "auto_ai" else manual_lbl
+        )
+        self.attack_mode_switch.pack(padx=2, pady=2)
+        self._tip_attack_mode = _Tooltip(self.attack_mode_switch, self._t("tip_attack_mode"))
+
         self.btn_save_cfg = ctk.CTkButton(
-            nav, text=self._t("btn_save_cfg"), width=136, height=30, corner_radius=7,
+            nav, text=self._t("btn_save_cfg"), width=128, height=30, corner_radius=7,
             fg_color=C_CARD, hover_color=C_SLATE, border_width=1,
             border_color=C_BORDER_CTRL, text_color=C_TEXT, font=(FONT, 11),
             command=self.save_settings,
@@ -595,25 +731,30 @@ class CoCMasterUI(ctk.CTk):
         self._tip_save_cfg = _Tooltip(self.btn_save_cfg, self._t("tip_save_cfg"))
 
         self.lbl_shortcut_hint = ctk.CTkLabel(
-            nav, text=self._t("shortcut_hint"), font=(FONT, 10), text_color=C_FAINT
+            nav, text=self._t("shortcut_hint"), font=(FONT, 9), text_color=C_FAINT
         )
-        self.lbl_shortcut_hint.pack(side="right", padx=(0, 12))
+        self.lbl_shortcut_hint.pack(side="right", padx=(0, 8))
 
-        # ============ 4. CONTENT AREA (2 TABS) ============
+        # ============ 4. CONTENT AREA (3 TABS) ============
         self.content_area = ctk.CTkFrame(self, fg_color="transparent")
         self.content_area.pack(fill="both", expand=True, padx=18, pady=(0, 4))
 
         self.tab_farming = ctk.CTkFrame(self.content_area, fg_color="transparent")
         self.tab_recorder = ctk.CTkFrame(self.content_area, fg_color="transparent")
+        self.tab_ai = ctk.CTkFrame(self.content_area, fg_color="transparent")
 
         self._build_farming_tab(self.tab_farming)
         self._build_recorder_tab(self.tab_recorder)
+        self._build_ai_tab(self.tab_ai)
 
         self.tab_farming.pack(fill="both", expand=True)
 
         # ============ INIT DATA ============
-        self.add_new_slot()
         self.refresh_profiles()
+        restored_slots = self._restore_last_slots_on_startup()
+        if not restored_slots:
+            self.add_new_slot()
+        self._apply_attack_mode_to_slots()
         self.refresh_devices()
         self.switch_category("Troops")
         self._ui_ready = True
@@ -621,12 +762,28 @@ class CoCMasterUI(ctk.CTk):
         self._mark_config_clean()
         self._sync_action_button_states()
 
+        if restored_slots:
+            if self._selected_profile:
+                self.log(
+                    self._t(
+                        "log_slots_restored_profile",
+                        count=len(self.troop_slots),
+                        name=self._selected_profile,
+                    )
+                )
+            else:
+                self.log(self._t("log_slots_restored", count=len(self.troop_slots)))
+
+        if self._attack_mode == "auto_ai":
+            self._maybe_warmup_yolo()
+
         # Desktop keyboard shortcuts (antislop R-32)
         self.bind("<Control-s>", lambda _e: self.save_settings())
         self.bind("<Control-S>", lambda _e: self.save_settings())
         self.bind("<F5>", lambda _e: self.refresh_devices())
         self.bind("<Control-Key-1>", lambda _e: self._select_tab("farming"))
         self.bind("<Control-Key-2>", lambda _e: self._select_tab("recorder"))
+        self.bind("<Control-Key-3>", lambda _e: self._select_tab("ai"))
         self.bind("<Escape>", self._cancel_slot_drag)
 
         try:
@@ -683,8 +840,21 @@ class CoCMasterUI(ctk.CTk):
         # Nav & config save
         farm_lbl = self._t("tab_farming")
         rec_lbl = self._t("tab_recorder")
-        self.main_tabs.configure(values=[farm_lbl, rec_lbl])
-        self.main_tabs.set(rec_lbl if self._active_tab_key == "recorder" else farm_lbl)
+        ai_lbl = self._t("tab_ai")
+        self.main_tabs.configure(values=[farm_lbl, rec_lbl, ai_lbl])
+        tab_label_map = {"farming": farm_lbl, "recorder": rec_lbl, "ai": ai_lbl}
+        self.main_tabs.set(tab_label_map.get(self._active_tab_key, farm_lbl))
+
+        manual_lbl = self._t("mode_manual")
+        auto_ai_lbl = self._t("mode_auto_ai")
+        self.attack_mode_switch.configure(values=[manual_lbl, auto_ai_lbl])
+        self.attack_mode_switch.set(
+            auto_ai_lbl if self._attack_mode == "auto_ai" else manual_lbl
+        )
+        if hasattr(self, "_tip_attack_mode"):
+            self._tip_attack_mode._hide()
+        self._tip_attack_mode = _Tooltip(self.attack_mode_switch, self._t("tip_attack_mode"))
+
         self.lbl_shortcut_hint.configure(text=self._t("shortcut_hint"))
         self.btn_save_cfg.configure(
             text=self._t("btn_save_cfg_dirty") if self._config_dirty else self._t("btn_save_cfg")
@@ -723,7 +893,9 @@ class CoCMasterUI(ctk.CTk):
         self.lbl_col_slot.configure(text=self._t("col_slot"))
         self.lbl_col_unit.configure(text=self._t("col_unit"))
         self.lbl_col_qty.configure(text=self._t("col_qty"))
-        self.lbl_col_pattern.configure(text=self._t("col_pattern"))
+        self.lbl_col_pattern.configure(
+            text=self._t("col_ai_unit") if self._attack_mode == "auto_ai" else self._t("col_pattern")
+        )
         self.lbl_col_delay.configure(text=self._t("col_delay"))
         self.lbl_empty_title.configure(text=self._t("empty_slots_title"))
         self.lbl_empty_sub.configure(text=self._t("empty_slots_sub"))
@@ -773,6 +945,31 @@ class CoCMasterUI(ctk.CTk):
         self.lbl_saved_count.configure(text=self._t("lbl_files_count", n=files_n))
         self._refresh_preview()
         self._update_saved_pattern_preview()
+
+        # AI Strategist tab
+        self.lbl_card_ai_config.configure(text=self._t("card_ai_config"))
+        self.lbl_ai_provider.configure(text=self._t("lbl_ai_provider"))
+        self.lbl_ai_model.configure(text=self._t("lbl_ai_model"))
+        self.lbl_ai_fallback.configure(text=self._t("lbl_ai_fallback"))
+        self.lbl_ai_endpoint.configure(text=self._t("lbl_ai_endpoint"))
+        self.lbl_ai_apikey.configure(text=self._t("lbl_ai_apikey"))
+        funnel_lbl = self._t("ai_fallback_funnel")
+        manual_fb_lbl = self._t("ai_fallback_manual")
+        self.ai_fallback_switch.configure(values=[funnel_lbl, manual_fb_lbl])
+        self.ai_fallback_switch.set(
+            manual_fb_lbl if self._ai_fallback == "manual" else funnel_lbl
+        )
+        self.btn_toggle_key.configure(
+            text=self._t("btn_hide_key") if self._ai_key_visible else self._t("btn_show_key")
+        )
+        self.btn_save_apikey.configure(text=self._t("btn_save_apikey"))
+        self._refresh_ai_key_badge()
+        self.lbl_card_ai_preview.configure(text=self._t("card_ai_preview"))
+        self.btn_test_ai.configure(
+            text=self._t("btn_testing_ai") if self._testing_ai else self._t("btn_test_ai")
+        )
+        if not self._ai_has_preview_result:
+            self._render_ai_preview_text(self._t("ai_preview_hint"))
         self._sync_action_button_states()
 
     # ---------- TAB BUILDERS ----------
@@ -1248,28 +1445,666 @@ class CoCMasterUI(ctk.CTk):
         )
         self.lbl_saved_preview.pack(fill="x", padx=16, pady=(0, 12))
 
+    def _build_ai_tab(self, parent):
+        # Card 1: Vision LLM Configuration
+        cfg = ctk.CTkFrame(
+            parent, fg_color=C_CARD, corner_radius=10,
+            border_width=1, border_color=C_BORDER,
+        )
+        cfg.pack(fill="x", pady=(0, 10))
+
+        ch = ctk.CTkFrame(cfg, fg_color="transparent")
+        ch.pack(fill="x", padx=16, pady=(12, 8))
+        self.lbl_card_ai_config = ctk.CTkLabel(
+            ch, text=self._t("card_ai_config"), font=(FONT, 13, "bold"), text_color=C_TEXT
+        )
+        self.lbl_card_ai_config.pack(side="left")
+
+        self.lbl_ai_key_badge = ctk.CTkLabel(
+            ch, text=self._t("ai_key_empty_badge"), font=(MONO, 10, "bold"),
+            fg_color=C_INNER, text_color=C_MUTED, corner_radius=6,
+            height=24, padx=9,
+        )
+        self.lbl_ai_key_badge.pack(side="right")
+
+        # Row 1: Provider | Model | Fallback
+        row1 = ctk.CTkFrame(cfg, fg_color="transparent")
+        row1.pack(fill="x", padx=16, pady=(0, 8))
+        row1.columnconfigure(0, weight=24, uniform="ai_r1")
+        row1.columnconfigure(1, weight=42, uniform="ai_r1")
+        row1.columnconfigure(2, weight=34, uniform="ai_r1")
+
+        # Col 0: Provider
+        p_col = ctk.CTkFrame(row1, fg_color="transparent")
+        p_col.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.lbl_ai_provider = ctk.CTkLabel(
+            p_col, text=self._t("lbl_ai_provider"), font=(FONT, 10), text_color=C_MUTED
+        )
+        self.lbl_ai_provider.pack(anchor="w", pady=(0, 4))
+        provider_vals = [AI_PROVIDER_LABELS.get(p, p.title()) for p in AI_PROVIDERS]
+        self.ai_provider_menu = ctk.CTkOptionMenu(
+            p_col, values=provider_vals, height=32, corner_radius=7, dynamic_resizing=False,
+            fg_color=C_INNER, button_color=C_SLATE, button_hover_color=C_SLATE_H,
+            text_color=C_TEXT, font=(FONT, 11, "bold"), anchor="w",
+            command=self.on_ai_provider_change,
+        )
+        self.ai_provider_menu.set(AI_PROVIDER_LABELS.get(self._ai_provider, "Gemini"))
+        self.ai_provider_menu.pack(fill="x")
+
+        # Col 1: Model
+        m_col = ctk.CTkFrame(row1, fg_color="transparent")
+        m_col.grid(row=0, column=1, sticky="ew", padx=3)
+        self.lbl_ai_model = ctk.CTkLabel(
+            m_col, text=self._t("lbl_ai_model"), font=(FONT, 10), text_color=C_MUTED
+        )
+        self.lbl_ai_model.pack(anchor="w", pady=(0, 4))
+        self.ent_ai_model = ctk.CTkEntry(
+            m_col, height=32, corner_radius=7,
+            fg_color=C_INNER, border_width=1, border_color=C_BORDER_CTRL,
+            text_color=C_TEXT, font=(MONO, 11),
+        )
+        self.ent_ai_model.insert(0, self._ai_model_init)
+        self.ent_ai_model.pack(fill="x")
+        self.ent_ai_model.bind("<KeyRelease>", lambda _: self._on_config_edited())
+        self.ent_ai_model.bind("<FocusOut>", lambda _: self._on_config_edited())
+
+        # Col 2: Fallback
+        fb_col = ctk.CTkFrame(row1, fg_color="transparent")
+        fb_col.grid(row=0, column=2, sticky="ew", padx=(6, 0))
+        self.lbl_ai_fallback = ctk.CTkLabel(
+            fb_col, text=self._t("lbl_ai_fallback"), font=(FONT, 10), text_color=C_MUTED
+        )
+        self.lbl_ai_fallback.pack(anchor="w", pady=(0, 4))
+        funnel_lbl = self._t("ai_fallback_funnel")
+        manual_fb_lbl = self._t("ai_fallback_manual")
+        self.ai_fallback_switch = ctk.CTkSegmentedButton(
+            fb_col,
+            values=[funnel_lbl, manual_fb_lbl],
+            height=32, corner_radius=7, font=(FONT, 10, "bold"),
+            fg_color=C_INNER, selected_color=C_SLATE, selected_hover_color=C_SLATE_H,
+            unselected_color=C_INNER, unselected_hover_color=C_BG,
+            text_color=C_TEXT,
+            command=self._on_ai_fallback_change,
+        )
+        self.ai_fallback_switch.set(
+            manual_fb_lbl if self._ai_fallback == "manual" else funnel_lbl
+        )
+        self.ai_fallback_switch.pack(fill="x")
+
+        # Row 2: Optional Endpoint URL
+        row2 = ctk.CTkFrame(cfg, fg_color="transparent")
+        row2.pack(fill="x", padx=16, pady=(0, 8))
+        self.lbl_ai_endpoint = ctk.CTkLabel(
+            row2, text=self._t("lbl_ai_endpoint"), font=(FONT, 10), text_color=C_MUTED
+        )
+        self.lbl_ai_endpoint.pack(anchor="w", pady=(0, 4))
+        self.ent_ai_endpoint = ctk.CTkEntry(
+            row2, height=32, corner_radius=7,
+            fg_color=C_INNER, border_width=1, border_color=C_BORDER_CTRL,
+            text_color=C_TEXT, font=(MONO, 11),
+            placeholder_text="https://openrouter.ai/api/v1/chat/completions",
+            placeholder_text_color=C_FAINT,
+        )
+        if self._ai_endpoint_init:
+            self.ent_ai_endpoint.insert(0, self._ai_endpoint_init)
+        self.ent_ai_endpoint.pack(fill="x")
+        self.ent_ai_endpoint.bind("<KeyRelease>", lambda _: self._on_config_edited())
+        self.ent_ai_endpoint.bind("<FocusOut>", lambda _: self._on_config_edited())
+
+        # Row 3: API Key (masked, stored ONLY in git-ignored ai_secrets.json)
+        row3 = ctk.CTkFrame(cfg, fg_color="transparent")
+        row3.pack(fill="x", padx=16, pady=(0, 12))
+        self.lbl_ai_apikey = ctk.CTkLabel(
+            row3, text=self._t("lbl_ai_apikey"), font=(FONT, 10), text_color=C_MUTED
+        )
+        self.lbl_ai_apikey.pack(anchor="w", pady=(0, 4))
+
+        key_bar = ctk.CTkFrame(row3, fg_color="transparent")
+        key_bar.pack(fill="x")
+        self.ent_ai_apikey = ctk.CTkEntry(
+            key_bar, height=32, corner_radius=7, show="•",
+            fg_color=C_INNER, border_width=1, border_color=C_BORDER_CTRL,
+            text_color=C_TEXT, font=(MONO, 11),
+        )
+        self.ent_ai_apikey.pack(side="left", fill="x", expand=True)
+
+        self.btn_toggle_key = ctk.CTkButton(
+            key_bar, text=self._t("btn_show_key"), width=66, height=32, corner_radius=7,
+            fg_color=C_INNER, hover_color=C_SLATE, border_width=1,
+            border_color=C_BORDER_CTRL, text_color=C_MUTED, font=(FONT, 11),
+            command=self.toggle_ai_key_visibility,
+        )
+        self.btn_toggle_key.pack(side="left", padx=(6, 0))
+
+        self.btn_save_apikey = ctk.CTkButton(
+            key_bar, text=self._t("btn_save_apikey"), width=102, height=32, corner_radius=7,
+            fg_color=C_GREEN, hover_color=C_GREEN_H, text_color="#FFFFFF",
+            font=(FONT, 11, "bold"), command=self.save_ai_api_key,
+        )
+        self.btn_save_apikey.pack(side="left", padx=(6, 0))
+
+        self._sync_ai_endpoint_state()
+        self._load_ai_api_key_for_provider(self._ai_provider)
+
+        # Card 2: Base Analysis & Battle Timeline Preview
+        prev = ctk.CTkFrame(
+            parent, fg_color=C_CARD, corner_radius=10,
+            border_width=1, border_color=C_BORDER,
+        )
+        prev.pack(fill="both", expand=True)
+
+        ph = ctk.CTkFrame(prev, fg_color="transparent")
+        ph.pack(fill="x", padx=16, pady=(12, 8))
+        self.lbl_card_ai_preview = ctk.CTkLabel(
+            ph, text=self._t("card_ai_preview"), font=(FONT, 12, "bold"), text_color=C_TEXT
+        )
+        self.lbl_card_ai_preview.pack(side="left")
+
+        self.btn_test_ai = ctk.CTkButton(
+            ph, text=self._t("btn_test_ai"), width=148, height=32, corner_radius=7,
+            fg_color=C_ACCENT, hover_color=C_ACC_HOV, text_color=C_ACC_TXT,
+            font=(FONT, 11, "bold"), command=self.test_ai_analysis,
+        )
+        self.btn_test_ai.pack(side="right")
+
+        self.ai_preview_box = ctk.CTkTextbox(
+            prev, height=150, font=(MONO, 11), fg_color=C_CONSOLE,
+            corner_radius=8, text_color="#A8C0D6",
+            border_width=1, border_color=C_DIVIDER, wrap="word", state="disabled",
+        )
+        self.ai_preview_box.pack(padx=16, pady=(0, 14), fill="both", expand=True)
+        self._render_ai_preview_text(self._t("ai_preview_hint"))
+
     def _resolve_tab_key(self, tab_name: str) -> str:
         low = str(tab_name or "").strip().lower()
         if low in ("recorder", "pattern recorder", "rekam pola"):
             return "recorder"
+        if low in ("ai", "ai strategist", "strategist"):
+            return "ai"
         return "farming"
 
     def _select_tab(self, tab_name: str):
         key = self._resolve_tab_key(tab_name)
-        label = self._t("tab_recorder") if key == "recorder" else self._t("tab_farming")
-        self.main_tabs.set(label)
+        label_map = {
+            "farming": self._t("tab_farming"),
+            "recorder": self._t("tab_recorder"),
+            "ai": self._t("tab_ai"),
+        }
+        self.main_tabs.set(label_map.get(key, self._t("tab_farming")))
         self.switch_main_tab(key)
 
     def switch_main_tab(self, tab_name: str):
         key = self._resolve_tab_key(tab_name)
         self._active_tab_key = key
+        for tkey, frame in (
+            ("farming", self.tab_farming),
+            ("recorder", self.tab_recorder),
+            ("ai", self.tab_ai),
+        ):
+            if tkey != key:
+                frame.pack_forget()
         if key == "recorder":
-            self.tab_farming.pack_forget()
             self.tab_recorder.pack(fill="both", expand=True)
             self._update_saved_pattern_preview()
+        elif key == "ai":
+            self.tab_ai.pack(fill="both", expand=True)
+            self._refresh_ai_key_badge()
         else:
-            self.tab_recorder.pack_forget()
             self.tab_farming.pack(fill="both", expand=True)
+
+    # ---------- ATTACK MODE & AI STRATEGIST ----------
+
+    def on_attack_mode_change(self, selected_label: str):
+        new_mode = _normalize_attack_mode(selected_label)
+        changed = new_mode != self._attack_mode
+        self._attack_mode = new_mode
+        try:
+            self.attack_mode_switch.set(
+                self._t("mode_auto_ai") if new_mode == "auto_ai" else self._t("mode_manual")
+            )
+        except (AttributeError, tk.TclError):
+            pass
+        self._sync_attack_mode_style()
+        self._apply_attack_mode_to_slots()
+        self._on_config_edited()
+        if changed and self._ui_ready:
+            mode_disp = self._t("mode_auto_ai") if new_mode == "auto_ai" else self._t("mode_manual")
+            self.log(self._t("log_ai_mode_changed", mode=mode_disp))
+
+    def _sync_attack_mode_style(self):
+        is_ai = self._attack_mode == "auto_ai"
+        try:
+            self.attack_mode_wrap.configure(border_color=C_CYAN if is_ai else C_BORDER)
+            self.attack_mode_switch.configure(
+                selected_color=C_AI_ACTIVE if is_ai else C_SLATE,
+                selected_hover_color=C_AI_ACT_H if is_ai else C_SLATE_H,
+            )
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _apply_attack_mode_to_slots(self):
+        is_ai = self._attack_mode == "auto_ai"
+        try:
+            self.lbl_col_pattern.configure(
+                text=self._t("col_ai_unit") if is_ai else self._t("col_pattern")
+            )
+        except (AttributeError, tk.TclError):
+            pass
+        for f in self.troop_slots:
+            if not hasattr(f, "opt_ai_unit"):
+                continue
+            try:
+                if is_ai:
+                    f.opt_pat.pack_forget()
+                    f.opt_ai_unit.pack(
+                        after=f.ent_qty, side="left", padx=3, pady=5, expand=True, fill="x"
+                    )
+                else:
+                    f.opt_ai_unit.pack_forget()
+                    f.opt_pat.pack(
+                        after=f.ent_qty, side="left", padx=3, pady=5, expand=True, fill="x"
+                    )
+            except tk.TclError:
+                pass
+            self._sync_slot_hero_eq_button(f)
+            self._validate_slot_pattern_style(f, warn_missing=False)
+
+    def on_ai_provider_change(self, selected_label: str):
+        new_provider = _normalize_ai_provider(selected_label)
+        cur_model = (self.ent_ai_model.get() or "").strip()
+        default_vals = set(DEFAULT_AI_MODELS.values())
+        self._ai_provider = new_provider
+        if not cur_model or cur_model in default_vals:
+            new_default = DEFAULT_AI_MODELS.get(new_provider, "gemini-3.5-flash-lite")
+            self.ent_ai_model.delete(0, "end")
+            self.ent_ai_model.insert(0, new_default)
+        self._sync_ai_endpoint_state()
+        self._load_ai_api_key_for_provider(new_provider)
+        self._on_config_edited()
+
+    def _on_ai_fallback_change(self, selected_label: str):
+        self._ai_fallback = _normalize_ai_fallback(selected_label)
+        self._on_config_edited()
+
+    def _sync_ai_endpoint_state(self):
+        use_endpoint = self._ai_provider in ("custom", "openrouter")
+        try:
+            self.ent_ai_endpoint.configure(
+                state="normal" if use_endpoint else "disabled",
+                text_color=C_TEXT if use_endpoint else C_FAINT,
+                border_color=C_BORDER_CTRL if use_endpoint else C_BORDER,
+            )
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _load_ai_api_key_for_provider(self, provider: str):
+        try:
+            existing = get_api_key(provider) or ""
+        except Exception:
+            existing = ""
+        try:
+            self.ent_ai_apikey.delete(0, "end")
+            if existing:
+                self.ent_ai_apikey.insert(0, existing)
+        except (AttributeError, tk.TclError):
+            pass
+        self._refresh_ai_key_badge()
+
+    def _refresh_ai_key_badge(self):
+        try:
+            saved = bool((get_api_key(self._ai_provider) or "").strip())
+        except Exception:
+            saved = False
+        try:
+            if saved:
+                self.lbl_ai_key_badge.configure(
+                    text=self._t("ai_key_saved_badge"),
+                    fg_color=C_GREEN_BG,
+                    text_color=C_GREEN_TXT,
+                )
+            else:
+                self.lbl_ai_key_badge.configure(
+                    text=self._t("ai_key_empty_badge"),
+                    fg_color=C_INNER,
+                    text_color=C_MUTED,
+                )
+        except (AttributeError, tk.TclError):
+            pass
+
+    def toggle_ai_key_visibility(self):
+        self._ai_key_visible = not self._ai_key_visible
+        try:
+            self.ent_ai_apikey.configure(show="" if self._ai_key_visible else "•")
+            self.btn_toggle_key.configure(
+                text=self._t("btn_hide_key") if self._ai_key_visible else self._t("btn_show_key")
+            )
+        except (AttributeError, tk.TclError):
+            pass
+
+    def save_ai_api_key(self):
+        key = (self.ent_ai_apikey.get() or "").strip()
+        try:
+            set_api_key(self._ai_provider, key)
+        except Exception as exc:
+            self.log(self._t("log_ai_test_err", err=exc))
+            return
+        self._refresh_ai_key_badge()
+        prov_lbl = AI_PROVIDER_LABELS.get(self._ai_provider, self._ai_provider)
+        self.log(self._t("log_ai_key_saved", provider=prov_lbl))
+
+    def _get_ai_model_value(self) -> str:
+        try:
+            raw = (self.ent_ai_model.get() or "").strip()
+            if raw:
+                return raw
+        except (AttributeError, tk.TclError):
+            pass
+        return DEFAULT_AI_MODELS.get(self._ai_provider, "gemini-3.5-flash-lite")
+
+    def _get_ai_endpoint_value(self) -> str:
+        try:
+            return (self.ent_ai_endpoint.get() or "").strip()
+        except (AttributeError, tk.TclError):
+            return ""
+
+    def _render_ai_preview_text(self, text: str):
+        try:
+            self.ai_preview_box.configure(state="normal")
+            self.ai_preview_box.delete("1.0", "end")
+            self.ai_preview_box.insert("end", text)
+            self.ai_preview_box.configure(state="disabled")
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _format_ai_plan_summary(self, plan: dict, elapsed_ms: float) -> str:
+        source = plan.get("source", "unknown")
+        side = plan.get("attack_side", "?")
+        analysis = plan.get("analysis", "")
+        sel_pts = ", ".join(plan.get("selected_points", []) or []) or "-"
+        timeline = plan.get("timeline", []) or []
+        lines = [
+            f"Source: {source}  |  Side: {side}  |  Steps: {len(timeline)}  |  {elapsed_ms:.0f}ms",
+            f"Selected Points: {sel_pts}",
+        ]
+        archetype = str(plan.get("archetype") or "").strip()
+        if archetype:
+            lines.append(f"Archetype: {archetype}")
+        tactical_call = str(plan.get("tactical_call") or "").replace("\u2014", "-").strip()
+        if tactical_call:
+            lines.append(f"The Call: {tactical_call}")
+        base_struct = plan.get("base_structure")
+        if isinstance(base_struct, dict) and base_struct.get("layout_label"):
+            th_pos = str(base_struct.get("th_position", "unknown"))
+            th_side = str(base_struct.get("th_side", "?"))
+            bomb_lbl = "YES" if base_struct.get("th_bomb_risk") else "NO"
+            lines.append(
+                f"Base Structure: {base_struct['layout_label']} | TH={th_pos}({th_side}) | GigaBomb={bomb_lbl}"
+            )
+        scanned_army = plan.get("scanned_army")
+        if scanned_army:
+            try:
+                from army_scanner import format_scanned_army_summary
+
+                scan_line = str(format_scanned_army_summary(scanned_army) or "").strip()
+                if scan_line:
+                    lines.append(f"Scanned Army: {scan_line}")
+            except Exception:
+                pass
+            if isinstance(scanned_army, (list, tuple)):
+                eq_hints = []
+                for entry in scanned_army:
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_eq = entry.get("equipment")
+                    if isinstance(raw_eq, (list, tuple)):
+                        clean_eq = [
+                            str(e).replace("\u2014", "-").strip()
+                            for e in raw_eq
+                            if str(e or "").strip()
+                        ][:2]
+                        if clean_eq:
+                            u_lbl = str(
+                                entry.get("unit") or f"S{entry.get('slot', '?')}"
+                            ).replace("\u2014", "-").strip()
+                            eq_hints.append(f"{u_lbl}[{'+'.join(clean_eq)}]")
+                if eq_hints:
+                    lines.append("Hero Equipment: " + ", ".join(eq_hints))
+        base_map = plan.get("base_map")
+        red_stats = base_map.get("red_area_stats") if isinstance(base_map, dict) else None
+        if isinstance(red_stats, dict):
+            safe_cnt = red_stats.get("safe_outer_count", 0)
+            adj_pts = [
+                str(p).strip()
+                for p in (red_stats.get("adjusted_points") or [])
+                if str(p).strip()
+            ]
+            red_line = f"Red-Area Safe: {safe_cnt}/16 pts"
+            if adj_pts:
+                red_line += f" (pushed: {','.join(adj_pts)})"
+            lines.append(red_line)
+        yolo_dets = base_map.get("yolo_detections") if isinstance(base_map, dict) else None
+        if yolo_dets:
+            try:
+                from yolo_detector import format_yolo_gui_summary
+
+                yline = format_yolo_gui_summary(yolo_dets)
+                if yline:
+                    lines.append(yline)
+            except Exception:
+                pass
+        geo = str(plan.get("geometry_summary") or "").replace("\u2014", "-").strip()
+        if geo:
+            lines.append(f"Geometry: {geo}")
+        threats = plan.get("threats")
+        if isinstance(threats, dict) and threats:
+            threat_parts = []
+            for key, label in (
+                ("town_hall", "TH"),
+                ("monolith", "Monolith"),
+                ("air_defenses", "AD"),
+                ("infernos", "Inferno"),
+                ("scattershots", "Scatter"),
+                ("eagle", "Eagle"),
+                ("air_sweepers", "Sweeper"),
+            ):
+                val = threats.get(key)
+                if isinstance(val, (list, tuple)):
+                    clean = [str(x).strip() for x in val if str(x).strip()]
+                    if clean:
+                        threat_parts.append(f"{label}={','.join(clean)}")
+                elif val is not None and str(val).strip():
+                    threat_parts.append(f"{label}={str(val).strip()}")
+            if threat_parts:
+                lines.append("Threats: " + " | ".join(threat_parts))
+        if analysis:
+            lines.append(f"Plan: {analysis}")
+        err = plan.get("error", "")
+        if err:
+            lines.append(f"Note: {err}")
+        lines.append("-" * 68)
+        for idx, step in enumerate(timeline, start=1):
+            t_val = step.get("t", 0.0)
+            slot = step.get("slot", "?")
+            act = step.get("action", "deploy")
+            pts = ",".join(step.get("points", []) or []) or "-"
+            qty = step.get("qty", 1)
+            note = step.get("note", "")
+            lines.append(f" {idx:2d}. t={t_val:4.1f}s | S{slot} | {act:<9} | qty={qty:<2} | pts=[{pts}] | {note}")
+        return "\n".join(lines)
+
+    def test_ai_analysis(self):
+        """Run AI base analysis in background thread (ADB live screenshot or local temp_screen.png)."""
+        if self._testing_ai:
+            return
+        self._testing_ai = True
+        try:
+            self.btn_test_ai.configure(state="disabled", text=self._t("btn_testing_ai"))
+        except (AttributeError, tk.TclError):
+            pass
+
+        settings = self.get_current_settings()
+        slots = []
+        for f in self.troop_slots:
+            s_entry = {
+                "type": f.opt_type.get(),
+                "qty": f.ent_qty.get(),
+                "pattern": f.opt_pat.get(),
+                "interval": f.interval_var.get(),
+                "ai_unit": f.opt_ai_unit.get() if hasattr(f, "opt_ai_unit") else "Auto",
+            }
+            eq_vals = list(getattr(f, "hero_equipment", []) or [])
+            if eq_vals and s_entry["type"] == "Hero":
+                s_entry["equipment"] = eq_vals[:2]
+            slots.append(s_entry)
+        slot_limit = self._effective_slot_limit()
+        raw_slot_coords = getattr(self.logic, "slot_coords", None)
+        slot_coords = list(raw_slot_coords) if raw_slot_coords else None
+
+        def _worker():
+            t0 = time.perf_counter()
+            try:
+                img_bgr = None
+                if self.adb.device_id:
+                    try:
+                        img_bgr = self.adb.capture_screen()
+                    except Exception:
+                        img_bgr = None
+                if img_bgr is None:
+                    for cand in ("temp_screen.png", "screen.png"):
+                        if os.path.isfile(cand):
+                            img_bgr = cv2.imread(cand)
+                            if img_bgr is not None:
+                                break
+                if img_bgr is None:
+                    msg = self._t("ai_preview_no_image")
+                    self._dispatch_ui(lambda m=msg: self._render_ai_preview_text(f"  {m}"))
+                    self.log(self._t("log_ai_test_err", err=msg))
+                    return
+
+                try:
+                    plan = plan_attack(
+                        img_bgr,
+                        slots,
+                        settings,
+                        slot_limit=slot_limit,
+                        timeout=12.0,
+                        slot_coords=slot_coords,
+                    )
+                except TypeError as te:
+                    if "slot_coords" not in str(te):
+                        raise
+                    plan = plan_attack(
+                        img_bgr,
+                        slots,
+                        settings,
+                        slot_limit=slot_limit,
+                        timeout=12.0,
+                    )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                base_map = plan.get("base_map") or {}
+                annotated_bgr = render_plan_overlay_image(
+                    img_bgr,
+                    base_map,
+                    plan=plan,
+                    max_width=960,
+                )
+                summary = self._format_ai_plan_summary(plan, elapsed_ms)
+
+                def _show():
+                    self._ai_has_preview_result = True
+                    self._render_ai_preview_text(summary)
+                    self._show_ai_preview_window(annotated_bgr, plan)
+
+                self._dispatch_ui(_show)
+                self.log(
+                    self._t(
+                        "log_ai_test_done",
+                        source=plan.get("source", "local_funnel"),
+                        steps=len(plan.get("timeline", []) or []),
+                        side=plan.get("attack_side", "?"),
+                        ms=elapsed_ms,
+                    )
+                )
+            except Exception as exc:
+                self.log(self._t("log_ai_test_err", err=exc))
+                self._dispatch_ui(
+                    lambda e=str(exc): self._render_ai_preview_text(f"  Error: {e}")
+                )
+            finally:
+                def _done():
+                    self._testing_ai = False
+                    if not self._closing:
+                        try:
+                            self.btn_test_ai.configure(
+                                state="normal", text=self._t("btn_test_ai")
+                            )
+                        except tk.TclError:
+                            pass
+                self._dispatch_ui(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_ai_preview_window(self, annotated_bgr, plan: dict):
+        if self._closing or annotated_bgr is None:
+            return
+        if self.ai_preview_win is not None:
+            try:
+                if self.ai_preview_win.winfo_exists():
+                    self.ai_preview_win.destroy()
+            except Exception:
+                pass
+
+        win = ctk.CTkToplevel(self, fg_color=C_BG)
+        self.ai_preview_win = win
+        win.title(self._t("ai_win_preview_title"))
+        win.attributes("-topmost", True)
+        win.focus_force()
+        win.after(200, lambda: self._apply_window_icon(win))
+
+        top = ctk.CTkFrame(win, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(12, 6))
+        src = plan.get("source", "local_funnel")
+        side = plan.get("attack_side", "?")
+        steps_n = len(plan.get("timeline", []) or [])
+        ctk.CTkLabel(
+            top,
+            text=f"{self._t('ai_win_preview_title')}  [{src} | {side} | {steps_n} steps]",
+            font=(FONT, 13, "bold"),
+            text_color=C_TEXT,
+        ).pack(side="left")
+
+        rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+        max_w = int(self.winfo_screenwidth() * 0.72)
+        max_h = int(self.winfo_screenheight() * 0.62)
+        scale = min(1.0, max_w / max(1, pil_img.width), max_h / max(1, pil_img.height))
+        if scale < 1.0:
+            pil_img = pil_img.resize(
+                (int(pil_img.width * scale), int(pil_img.height * scale)),
+                Image.LANCZOS,
+            )
+        tk_img = ImageTk.PhotoImage(pil_img)
+        win._tk_img = tk_img
+
+        canvas = tk.Canvas(
+            win, width=pil_img.width, height=pil_img.height,
+            bg=C_CONSOLE, highlightthickness=1, highlightbackground=C_BORDER,
+        )
+        canvas.pack(padx=14, pady=4)
+        canvas.create_image(0, 0, anchor="nw", image=tk_img)
+
+        foot = ctk.CTkFrame(win, fg_color="transparent")
+        foot.pack(fill="x", padx=14, pady=(6, 12))
+        ctk.CTkLabel(
+            foot, text=self._t("ai_preview_legend"),
+            font=(MONO, 10), text_color=C_MUTED,
+        ).pack(side="left")
+        ctk.CTkButton(
+            foot, text=self._t("btn_close"), width=90, height=30, corner_radius=7,
+            fg_color=C_SLATE, hover_color=C_SLATE_H, text_color=C_TEXT,
+            font=(FONT, 11, "bold"), command=win.destroy,
+        ).pack(side="right")
+        win.bind("<Escape>", lambda _e: win.destroy())
 
     def _get_reward_mode_canonical(self) -> str:
         """Return canonical reward mode ('Focus' or 'Random') regardless of active UI language."""
@@ -1417,7 +2252,7 @@ class CoCMasterUI(ctk.CTk):
                 except Exception:
                     pass
             self._hotkey_handle = None
-        for win in (self.picker_win, self.calib_win):
+        for win in (self.picker_win, self.calib_win, self.ai_preview_win):
             if win is not None:
                 try:
                     if win.winfo_exists():
@@ -2128,10 +2963,124 @@ class CoCMasterUI(ctk.CTk):
         self.config["Settings"]["auto_zoom_out"] = "true" if bool(self.auto_zoom_out_var.get()) else "false"
         self.config["Settings"]["reload_delay"] = self.reload_val.get()
         self.config["Settings"]["language"] = self.lang.lower()
+        self.config["Settings"]["attack_mode"] = self._attack_mode
+        self.config["Settings"]["ai_provider"] = self._ai_provider
+        self.config["Settings"]["ai_model"] = self._get_ai_model_value()
+        self.config["Settings"]["ai_endpoint"] = self._get_ai_endpoint_value()
+        self.config["Settings"]["ai_fallback"] = self._ai_fallback
+        self._persist_last_slots(write=False)
         self._write_config()
         self._refresh_settings_snapshot()
         self._mark_config_clean()
         self.log(self._t("log_settings_saved"))
+
+    def _serialize_current_slots(self):
+        out = []
+        for f in self.troop_slots:
+            item = {
+                "type": f.opt_type.get(),
+                "qty": f.ent_qty.get(),
+                "pattern": f.opt_pat.get(),
+                "interval": f.interval_var.get(),
+                "ai_unit": f.opt_ai_unit.get() if hasattr(f, "opt_ai_unit") else "Auto",
+            }
+            eq_vals = list(getattr(f, "hero_equipment", []) or [])
+            if eq_vals and item["type"] == "Hero":
+                item["equipment"] = eq_vals[:2]
+            out.append(item)
+        return out
+
+    def _persist_last_slots(self, write: bool = True):
+        if "Settings" not in self.config:
+            self.config["Settings"] = {}
+        profile_name = ""
+        if self._selected_profile and self._selected_profile not in ("Pilih Profil...", "Select Profile..."):
+            if os.path.isfile(os.path.join("profiles", f"{self._selected_profile}.json")):
+                profile_name = self._selected_profile
+        self.config["Settings"]["last_profile"] = profile_name
+        self.config["Settings"]["last_slots"] = json.dumps(
+            self._serialize_current_slots(), ensure_ascii=False
+        )
+        if write:
+            self._write_config()
+
+    def _restore_last_slots_on_startup(self) -> bool:
+        """Restore last_slots or last_profile from config.ini on startup. Returns True if restored."""
+        settings = self.config["Settings"]
+        last_profile = (settings.get("last_profile", "") or "").strip()
+        raw_last_slots = (settings.get("last_slots", "") or "").strip()
+        menu_vals = list(self.profile_menu.cget("values"))
+
+        if raw_last_slots:
+            try:
+                parsed = json.loads(raw_last_slots)
+                if isinstance(parsed, list):
+                    valid_items = [item for item in parsed[:MAX_SLOTS] if isinstance(item, dict)]
+                    if valid_items:
+                        for s_data in valid_items:
+                            self.add_new_slot(init_data=s_data, warn_missing=False)
+                        if (
+                            last_profile
+                            and last_profile not in ("Pilih Profil...", "Select Profile...")
+                            and last_profile in menu_vals
+                        ):
+                            self._selected_profile = last_profile
+                            self.profile_menu.set(last_profile)
+                        return True
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+
+        if last_profile and last_profile not in ("Pilih Profil...", "Select Profile..."):
+            profile_path = os.path.join("profiles", f"{last_profile}.json")
+            if os.path.isfile(profile_path):
+                try:
+                    with open(profile_path, "r", encoding="utf-8") as fh:
+                        slots_data = json.load(fh)
+                    if isinstance(slots_data, list):
+                        valid_items = [
+                            item for item in slots_data[:MAX_SLOTS] if isinstance(item, dict)
+                        ]
+                        if valid_items:
+                            for s_data in valid_items:
+                                self.add_new_slot(init_data=s_data, warn_missing=False)
+                            if last_profile in menu_vals:
+                                self._selected_profile = last_profile
+                                self.profile_menu.set(last_profile)
+                            return True
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    pass
+
+        return False
+
+    def _maybe_warmup_yolo(self):
+        try:
+            from yolo_detector import warmup_local_yolo_async
+
+            warmup_local_yolo_async()
+        except Exception:
+            pass
+
+    def _summarize_active_slots(self, slots):
+        slot_coords = getattr(self.logic, "slot_coords", None) or []
+        items = list(slots or [])
+        if slot_coords:
+            items = items[:len(slot_coords)]
+        active_count = 0
+        total_units = 0
+        for s in items:
+            if not isinstance(s, dict):
+                continue
+            utype = str(s.get("type", "") or "").strip().lower()
+            if not utype or utype == "empty":
+                continue
+            try:
+                qty = int(str(s.get("qty", 0) or 0).strip())
+            except ValueError:
+                qty = 0
+            if qty > 0:
+                active_count += 1
+                total_units += qty
+        return active_count, total_units, len(slot_coords)
 
     def _write_config(self):
         with open("config.ini", "w", encoding="utf-8") as f:
@@ -2224,14 +3173,35 @@ class CoCMasterUI(ctk.CTk):
         f.ent_qty.bind("<KeyRelease>", lambda _: self._refresh_settings_snapshot())
         f.ent_qty.bind("<FocusOut>", lambda _: self._refresh_settings_snapshot())
 
-        # Pattern dropdown
+        # Pattern dropdown (Manual mode) & AI Unit dropdown (Auto AI mode)
         f.opt_pat = ctk.CTkOptionMenu(
             f, values=["Default"], height=30, corner_radius=6, dynamic_resizing=False,
             command=lambda _, frame=f: self._on_slot_pattern_change(frame),
             fg_color=C_CARD, button_color=C_SLATE, button_hover_color=C_SLATE_H,
             text_color=C_TEXT, font=(FONT, 11), anchor="w",
         )
-        f.opt_pat.pack(side="left", padx=3, pady=5, expand=True, fill="x")
+        ai_units = list(AI_UNIT_PRESETS) if AI_UNIT_PRESETS else ["Auto"]
+        if "Auto" not in ai_units:
+            ai_units.insert(0, "Auto")
+        f.opt_ai_unit = ctk.CTkOptionMenu(
+            f, values=ai_units, height=30, corner_radius=6, dynamic_resizing=False,
+            command=lambda _, frame=f: self._on_slot_ai_unit_change(frame),
+            fg_color=C_CARD, button_color=C_SLATE, button_hover_color=C_SLATE_H,
+            text_color=C_TEXT, font=(FONT, 11), anchor="w",
+        )
+        f.opt_ai_unit.set("Auto")
+        f.hero_equipment = []
+        f.btn_hero_eq = ctk.CTkButton(
+            f, text="EQ", width=44, height=30, corner_radius=6,
+            fg_color=C_CARD, border_width=1, border_color=C_BORDER_CTRL,
+            hover_color=C_SLATE, text_color=C_MUTED, font=(MONO, 10, "bold"),
+            command=lambda frame=f: self.edit_hero_equipment(frame),
+        )
+        f._tip_hero_eq = _Tooltip(f.btn_hero_eq, self._t("tip_hero_eq"))
+        if self._attack_mode == "auto_ai":
+            f.opt_ai_unit.pack(side="left", padx=3, pady=5, expand=True, fill="x")
+        else:
+            f.opt_pat.pack(side="left", padx=3, pady=5, expand=True, fill="x")
 
         # Right-side row actions: [Delay] [▲] [▼] [✕]
         f.btn_delete = ctk.CTkButton(
@@ -2290,6 +3260,16 @@ class CoCMasterUI(ctk.CTk):
             f.ent_qty.delete(0, "end")
             f.ent_qty.insert(0, str(init_data.get("qty", "1")))
             f.interval_var.set(str(init_data.get("interval", "Default")))
+            saved_ai_unit = str(init_data.get("ai_unit", "Auto") or "Auto").strip() or "Auto"
+            cur_ai_vals = list(f.opt_ai_unit.cget("values"))
+            if saved_ai_unit not in cur_ai_vals:
+                f.opt_ai_unit.configure(values=cur_ai_vals + [saved_ai_unit])
+            f.opt_ai_unit.set(saved_ai_unit)
+            raw_eq = init_data.get("equipment")
+            if isinstance(raw_eq, (list, tuple)):
+                f.hero_equipment = [str(e).strip() for e in raw_eq if str(e or "").strip()][:2]
+            else:
+                f.hero_equipment = []
             self._update_interval_button_style(f)
             self._populate_slot_pattern_menu(
                 f, desired=init_data.get("pattern", "Default"), warn_missing=warn_missing
@@ -2297,8 +3277,144 @@ class CoCMasterUI(ctk.CTk):
         else:
             self._populate_slot_pattern_menu(f, desired="Default", warn_missing=False)
 
+        self._sync_slot_hero_eq_button(f)
         self._refresh_settings_snapshot()
         return f
+
+    def _sync_slot_hero_eq_button(self, frame):
+        """Show compact Hero Equipment button only for Hero slots in Auto AI mode."""
+        if not hasattr(frame, "btn_hero_eq"):
+            return
+        try:
+            is_hero_ai = (
+                self._attack_mode == "auto_ai"
+                and str(frame.opt_type.get()).strip() == "Hero"
+            )
+            eq_list = list(getattr(frame, "hero_equipment", []) or [])[:2]
+            if is_hero_ai:
+                if eq_list:
+                    frame.btn_hero_eq.configure(
+                        text=f"{len(eq_list)} EQ",
+                        border_color=C_GOLD,
+                        text_color=C_GOLD,
+                        fg_color=C_INNER,
+                    )
+                else:
+                    frame.btn_hero_eq.configure(
+                        text="EQ",
+                        border_color=C_BORDER_CTRL,
+                        text_color=C_MUTED,
+                        fg_color=C_CARD,
+                    )
+                if not frame.btn_hero_eq.winfo_ismapped():
+                    frame.btn_hero_eq.pack(after=frame.opt_ai_unit, side="left", padx=(2, 3), pady=5)
+            else:
+                if frame.btn_hero_eq.winfo_ismapped():
+                    frame.btn_hero_eq.pack_forget()
+        except tk.TclError:
+            pass
+
+    def edit_hero_equipment(self, frame):
+        """Open a compact modal allowing the user to pick up to 2 Hero Equipments (no Supercell API)."""
+        hero_name = str(frame.opt_ai_unit.get() if hasattr(frame, "opt_ai_unit") else "Hero").strip() or "Hero"
+        hero_low = hero_name.lower()
+
+        hero_key = None
+        if "queen" in hero_low or hero_low == "aq":
+            hero_key = "archer queen"
+        elif "king" in hero_low or hero_low == "bk":
+            hero_key = "barbarian king"
+        elif "warden" in hero_low or hero_low == "gw":
+            hero_key = "grand warden"
+        elif "champion" in hero_low or hero_low == "rc":
+            hero_key = "royal champion"
+        elif "minion" in hero_low or "prince" in hero_low or hero_low == "mp":
+            hero_key = "minion prince"
+
+        options = []
+        for _k, info in (HERO_EQUIPMENT_DB or {}).items():
+            if not isinstance(info, dict):
+                continue
+            eq_hero = str(info.get("hero", "")).strip().lower()
+            eq_name = str(info.get("name", "")).strip()
+            if not eq_name:
+                continue
+            if hero_key is None or eq_hero == hero_key:
+                options.append((eq_name, str(info.get("hero", "")).strip()))
+        options.sort(key=lambda pair: (pair[1], pair[0]))
+        if not options:
+            return
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title(self._t("dlg_hero_eq_title", hero=hero_name))
+        dlg.geometry("380x420")
+        dlg.resizable(False, False)
+        dlg.configure(fg_color=C_BG)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        ctk.CTkLabel(
+            dlg, text=self._t("dlg_hero_eq_sub"), font=(FONT, 11),
+            text_color=C_MUTED, wraplength=340, justify="left",
+        ).pack(anchor="w", padx=16, pady=(14, 8))
+
+        scroll = ctk.CTkScrollableFrame(dlg, fg_color=C_CARD, corner_radius=8)
+        scroll.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+
+        current_set = {e.lower() for e in (getattr(frame, "hero_equipment", []) or [])}
+        vars_list = []
+
+        def _on_toggle(var_ref):
+            selected_now = [v for _, v in vars_list if v.get()]
+            if len(selected_now) > 2:
+                var_ref.set(False)
+                messagebox.showinfo(self._t("dlg_info_title"), self._t("dlg_hero_eq_max"), parent=dlg)
+
+        for eq_name, eq_hero_lbl in options:
+            v = tk.BooleanVar(value=(eq_name.lower() in current_set))
+            lbl = eq_name if hero_key is not None else f"{eq_name} ({eq_hero_lbl})"
+            cb = ctk.CTkCheckBox(
+                scroll, text=lbl, variable=v, font=(FONT, 11),
+                text_color=C_TEXT, fg_color=C_GOLD, hover_color=C_GOLD_H,
+                command=lambda vr=v: _on_toggle(vr),
+            )
+            cb.pack(anchor="w", padx=8, pady=4)
+            vars_list.append((eq_name, v))
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.pack(fill="x", padx=16, pady=(0, 14))
+
+        def _clear_eq():
+            frame.hero_equipment = []
+            self._sync_slot_hero_eq_button(frame)
+            self._refresh_settings_snapshot()
+            self._persist_last_slots(write=True)
+            dlg.destroy()
+
+        def _save_eq():
+            chosen = [nm for nm, vr in vars_list if vr.get()][:2]
+            frame.hero_equipment = chosen
+            self._sync_slot_hero_eq_button(frame)
+            self._refresh_settings_snapshot()
+            self._persist_last_slots(write=True)
+            dlg.destroy()
+
+        ctk.CTkButton(
+            btn_row, text=self._t("btn_hero_eq_clear"), width=100, height=30,
+            fg_color=C_SLATE, hover_color=C_SLATE_H, text_color=C_TEXT,
+            font=(FONT, 11), command=_clear_eq,
+        ).pack(side="left")
+        ctk.CTkButton(
+            btn_row, text=self._t("btn_save"), width=90, height=30,
+            fg_color=C_GREEN, hover_color=C_GREEN_H, text_color="#FFFFFF",
+            font=(FONT, 11, "bold"), command=_save_eq,
+        ).pack(side="right")
+        ctk.CTkButton(
+            btn_row, text=self._t("btn_cancel"), width=80, height=30,
+            fg_color="transparent", border_width=1, border_color=C_BORDER_CTRL,
+            hover_color=C_SLATE, text_color=C_MUTED, font=(FONT, 11),
+            command=dlg.destroy,
+        ).pack(side="right", padx=(0, 6))
 
     def _on_slot_type_change(self, frame):
         cur_pat = frame.opt_pat.get()
@@ -2306,10 +3422,15 @@ class CoCMasterUI(ctk.CTk):
         files = list_patterns_for_type(unit_type)
         keep = cur_pat if cur_pat in files else "Default"
         self._populate_slot_pattern_menu(frame, desired=keep, warn_missing=False)
+        self._sync_slot_hero_eq_button(frame)
         self._refresh_settings_snapshot()
 
     def _on_slot_pattern_change(self, frame):
         self._validate_slot_pattern_style(frame, warn_missing=False)
+        self._refresh_settings_snapshot()
+
+    def _on_slot_ai_unit_change(self, frame):
+        self._sync_slot_hero_eq_button(frame)
         self._refresh_settings_snapshot()
 
     def _populate_slot_pattern_menu(self, frame, desired=None, warn_missing=False):
@@ -2326,7 +3447,7 @@ class CoCMasterUI(ctk.CTk):
     def _validate_slot_pattern_style(self, frame, warn_missing=False):
         unit_type = frame.opt_type.get()
         pat = frame.opt_pat.get()
-        missing = not pattern_exists(unit_type, pat)
+        missing = (self._attack_mode != "auto_ai") and (not pattern_exists(unit_type, pat))
         slot_idx = self.troop_slots.index(frame) if frame in self.troop_slots else -1
         calibrated = getattr(self.logic, "slot_coords", None) or []
         uncalibrated = bool(calibrated) and slot_idx >= len(calibrated)
@@ -2485,7 +3606,11 @@ class CoCMasterUI(ctk.CTk):
         idx = self.troop_slots.index(frame) + 1 if frame in self.troop_slots else 1
         utype = frame.opt_type.get()
         qty = frame.ent_qty.get() or "1"
-        pat = frame.opt_pat.get()
+        pat = (
+            frame.opt_ai_unit.get()
+            if (self._attack_mode == "auto_ai" and hasattr(frame, "opt_ai_unit"))
+            else frame.opt_pat.get()
+        )
         raw_int = frame.interval_var.get()
         delay_lbl = self._t("delay_auto") if raw_int == "Default" else f"{raw_int}s"
         return f"⋮⋮   S{idx}   |   {utype} x{qty}   |   {pat}   ({delay_lbl})"
@@ -2749,11 +3874,12 @@ class CoCMasterUI(ctk.CTk):
                 self._t("dlg_invalid_profile_msg"),
             )
             return
-        slots_data = self.get_current_settings()["slots"]
+        slots_data = self._serialize_current_slots()
         with open(os.path.join("profiles", f"{name}.json"), "w", encoding="utf-8") as f:
             json.dump(slots_data, f, indent=4)
         self._selected_profile = name
         self.refresh_profiles()
+        self._persist_last_slots(write=True)
         self.log(self._t("log_profile_saved", name=name))
 
     def delete_profile(self):
@@ -2772,6 +3898,8 @@ class CoCMasterUI(ctk.CTk):
                 os.remove(path)
                 self._selected_profile = None
                 self.refresh_profiles()
+                if self.config["Settings"].get("last_profile", "") == sel:
+                    self._persist_last_slots(write=True)
                 self.log(self._t("log_profile_deleted", name=sel))
             except OSError as exc:
                 self.log(self._t("log_profile_del_fail", name=sel, err=exc))
@@ -2813,6 +3941,7 @@ class CoCMasterUI(ctk.CTk):
         self._selected_profile = name
         if name in self.profile_menu.cget("values"):
             self.profile_menu.set(name)
+        self._persist_last_slots(write=True)
         self._sync_action_button_states()
         if missing_count:
             self.log(self._t("log_profile_loaded_missing", name=name, count=missing_count))
@@ -3109,6 +4238,21 @@ class CoCMasterUI(ctk.CTk):
             return
         if not self.bot_running:
             self._refresh_settings_snapshot()
+            self._persist_last_slots(write=True)
+            active_slots_count, total_units, calib_count = self._summarize_active_slots(
+                self.get_current_settings().get("slots", [])
+            )
+            mode_label = "Auto AI" if self._attack_mode == "auto_ai" else "Manual"
+            self.log(
+                self._t(
+                    "log_active_army_summary",
+                    mode=mode_label,
+                    slots=active_slots_count,
+                    units=total_units,
+                )
+            )
+            if active_slots_count == 1 and total_units == 1 and calib_count >= 3:
+                self.log(self._t("log_single_slot_warning", calib=calib_count))
             self.bot_running = True
             self._session_started_at = time.time()
             self.btn_start.configure(
@@ -3119,6 +4263,8 @@ class CoCMasterUI(ctk.CTk):
                 state="normal", fg_color=C_RED_BG, hover_color=C_RED,
                 border_color=C_RED, text_color=C_RED_TXT,
             )
+            if self._attack_mode == "auto_ai":
+                self._maybe_warmup_yolo()
             self.set_engine_state("DETECT_SCREEN")
             if self._timer_after_id is None:
                 self._tick_timer()
@@ -3144,14 +4290,22 @@ class CoCMasterUI(ctk.CTk):
         """Read all widgets on the main thread and update the lock-protected snapshot."""
         if not self._ui_ready or self._closing:
             return
+        attack_mode = self._attack_mode
         active_slots = []
         for f in self.troop_slots:
-            active_slots.append({
+            slot_item = {
                 "type": f.opt_type.get(),
                 "qty": f.ent_qty.get(),
                 "pattern": f.opt_pat.get(),
                 "interval": f.interval_var.get(),
-            })
+            }
+            ai_unit = f.opt_ai_unit.get() if hasattr(f, "opt_ai_unit") else "Auto"
+            if attack_mode == "auto_ai" or (ai_unit and ai_unit != "Auto"):
+                slot_item["ai_unit"] = ai_unit
+            eq_vals = list(getattr(f, "hero_equipment", []) or [])
+            if eq_vals and slot_item["type"] == "Hero":
+                slot_item["equipment"] = eq_vals[:2]
+            active_slots.append(slot_item)
 
         snap = {
             "min_gold": parse_number(self.ent_gold.get()),
@@ -3165,6 +4319,11 @@ class CoCMasterUI(ctk.CTk):
             "reward_mode": self._get_reward_mode_canonical(),
             "auto_zoom_out": bool(self.auto_zoom_out_var.get()),
             "reload_delay": self.reload_val.get(),
+            "attack_mode": attack_mode,
+            "ai_provider": self._ai_provider,
+            "ai_model": self._get_ai_model_value(),
+            "ai_endpoint": self._get_ai_endpoint_value(),
+            "ai_fallback": self._ai_fallback,
         }
         with self._settings_lock:
             self._settings_snapshot = snap

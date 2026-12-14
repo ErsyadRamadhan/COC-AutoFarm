@@ -1,7 +1,15 @@
 import json
+import math
 import os
 import random
 import time
+
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = None
+    np = None
 
 # Default koordinat (resolusi kanonik 1280x720). Bisa dioverride di config.ini [Coordinates]
 DEFAULT_COORDS = {
@@ -45,7 +53,91 @@ def _parse_seconds(value, default=None):
         return default
 
 
+def _build_smooth_deploy_points(mapped_points, qty, is_outer_spawn=False, style="point"):
+    """Bangun daftar koordinat deploy (canonical 1280x720):
+    - Untuk outer spawn multi-titik (qty >= 3, len(mapped_points) >= 2, style != 'corners'),
+      lakukan interpolasi polyline merata sepanjang garis titik (smooth line sweep)
+      dengan jitter organik +/-3px agar pasukan menyebar alami seperti pemain pro.
+    - Untuk funnel ('corners'), titik tunggal, qty < 3, atau inner spell, gunakan
+      distribusi titik target eksak (+/-4px outer, +/-8px inner spells)."""
+    if not mapped_points:
+        return []
+    try:
+        count = int(qty)
+    except (ValueError, TypeError):
+        count = 0
+    if count <= 0:
+        return []
+
+    pts = []
+    for pt in mapped_points:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            try:
+                pts.append((float(pt[0]), float(pt[1])))
+            except (ValueError, TypeError):
+                continue
+    if not pts:
+        return []
+
+    norm_style = str(style or "point").strip().lower()
+    if is_outer_spawn and count >= 3 and len(pts) >= 2 and norm_style != "corners":
+        seg_lengths = []
+        total_len = 0.0
+        for i in range(len(pts) - 1):
+            seg_len = math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+            seg_lengths.append(seg_len)
+            total_len += seg_len
+
+        result = []
+        if total_len <= 1e-6:
+            bx, by = pts[0]
+            for _ in range(count):
+                result.append(
+                    (
+                        int(round(bx)) + random.randint(-3, 3),
+                        int(round(by)) + random.randint(-3, 3),
+                    )
+                )
+            return result
+
+        for n in range(count):
+            target_dist = (n / float(count - 1)) * total_len
+            acc = 0.0
+            ix, iy = pts[-1]
+            for i, seg_len in enumerate(seg_lengths):
+                if seg_len <= 1e-6:
+                    continue
+                if target_dist <= acc + seg_len or i == len(seg_lengths) - 1:
+                    local_t = max(0.0, min(1.0, (target_dist - acc) / seg_len))
+                    ix = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * local_t
+                    iy = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * local_t
+                    break
+                acc += seg_len
+            result.append(
+                (
+                    int(round(ix)) + random.randint(-3, 3),
+                    int(round(iy)) + random.randint(-3, 3),
+                )
+            )
+        return result
+
+    jitter_px = 4 if is_outer_spawn else 8
+    result = []
+    for n in range(count):
+        cx, cy = pts[n % len(pts)]
+        result.append(
+            (
+                int(round(cx)) + random.randint(-jitter_px, jitter_px),
+                int(round(cy)) + random.randint(-jitter_px, jitter_px),
+            )
+        )
+    return result
+
+
 class AttackLogic:
+    HERO_HP_RESCUE_THRESHOLD = 0.42
+    WARDEN_HP_RESCUE_THRESHOLD = 0.24
+    _build_smooth_deploy_points = staticmethod(_build_smooth_deploy_points)
     def __init__(self, adb, coords=None):
         self.adb = adb
         self.coords = dict(DEFAULT_COORDS)
@@ -256,14 +348,17 @@ class AttackLogic:
         except TypeError:
             return self.handle_pick_reward(reward_mode, ui)
 
-    def _clear_pick_reward_if_present(self, eye, ui, reward_mode="Focus", max_clears=3):
+    def _clear_pick_reward_if_present(
+        self, eye, ui, reward_mode="Focus", max_clears=3, capture_fn=None, on_clear=None
+    ):
         """Tutup popup Pick a Reward bila muncul secara cepat & verifikasi sampai benar-benar hilang.
         Return True jika sempat menutup popup."""
         cleared = False
+        cap = capture_fn if capture_fn is not None else self.adb.capture_screen
         for _ in range(max_clears):
             if not ui.bot_running:
                 return cleared
-            screen = self.adb.capture_screen()
+            screen = cap()
             found, banner_pos = self._find_pick_reward_banner(eye, screen)
             if not found:
                 break
@@ -271,6 +366,8 @@ class AttackLogic:
             shape = getattr(screen, "shape", None)
             self._invoke_pick_reward(reward_mode, ui, banner_pos=banner_pos, screen_shape=shape)
             cleared = True
+            if on_clear is not None:
+                on_clear()
             if not self._sleep(0.25, ui):
                 return cleared
         return cleared
@@ -322,6 +419,817 @@ class AttackLogic:
             if not self._sleep(0.10 + random.uniform(0.01, 0.04), ui):
                 return False
         return True
+
+    @staticmethod
+    def _default_delay_for_type(unit_type):
+        """Default jeda deploy kanonik (detik) berdasarkan tipe slot."""
+        if unit_type in SIEGE_TYPES:
+            return 0.25
+        if unit_type in HERO_TYPES:
+            return 0.35
+        if unit_type in SPELL_TYPES:
+            return 0.45
+        return 0.06
+
+    @staticmethod
+    def _resolve_slot_delay(slot_cfg, default_delay):
+        """Gunakan custom interval pada konfigurasi slot jika tersedia."""
+        delay = default_delay
+        raw_interval = (slot_cfg or {}).get("interval", "Default")
+        if raw_interval not in (None, "", "Default"):
+            text = str(raw_interval).strip().lower()
+            if text.endswith("s"):
+                text = text[:-1].strip()
+            try:
+                delay = max(0.0, float(text))
+            except (ValueError, TypeError):
+                pass
+        return delay
+
+    def _is_slot_depleted(self, screen, slot_pos) -> bool:
+        """Deteksi apakah slot di bottom bar sudah habis (x0) atau Hero sudah mati/grayed-out.
+        Mengembalikan False secara aman jika screen None/invalid atau frame dummy uniform (std < 3.0)."""
+        if screen is None or slot_pos is None or cv2 is None or np is None:
+            return False
+        if not isinstance(screen, np.ndarray) or screen.size == 0 or screen.ndim != 3:
+            return False
+        if screen.shape[2] < 3:
+            return False
+        try:
+            h, w = int(screen.shape[0]), int(screen.shape[1])
+            if h <= 0 or w <= 0:
+                return False
+            cx, cy = float(slot_pos[0]), float(slot_pos[1])
+            sx = int(round(cx * w / 1280.0))
+            sy = int(round(cy * h / 720.0))
+            rx = max(12, int(w * 0.018))
+            ry = max(14, int(h * 0.032))
+            x0, x1 = max(0, sx - rx), min(w, sx + rx)
+            y0, y1 = max(0, sy - ry), min(h, sy + ry)
+            if x1 <= x0 or y1 <= y0:
+                return False
+            patch = screen[y0:y1, x0:x1, :3]
+            if patch.size == 0 or float(patch.std()) < 3.0:
+                return False
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            sat = hsv[:, :, 1]
+            mean_sat = float(sat.mean())
+            vivid_ratio = float((sat >= 50).mean())
+            return bool(mean_sat < 26.0 and vivid_ratio < 0.09)
+        except Exception:
+            return False
+
+    def _check_hero_hp_rescue(
+        self, screen, deployed_hero_slots, activated_ability_slots, ui
+    ) -> int:
+        """Closed-loop real-time Hero HP rescue: trigger emergency Hero Ability when live HP <= threshold."""
+        if not deployed_hero_slots:
+            return 0
+        if ui is not None and not getattr(ui, "bot_running", True):
+            return 0
+        if screen is None or np is None:
+            return 0
+        if not isinstance(screen, np.ndarray) or screen.size == 0 or screen.ndim != 3:
+            return 0
+        if screen.shape[2] < 3:
+            return 0
+        try:
+            if int(screen.max()) == int(screen.min()):
+                return 0
+        except Exception:
+            return 0
+
+        try:
+            from army_scanner import read_hero_hp_ratio
+        except Exception:
+            return 0
+
+        rescued = 0
+        for h_idx, h_cfg in deployed_hero_slots:
+            if ui is not None and not getattr(ui, "bot_running", True):
+                break
+            if h_idx in activated_ability_slots:
+                continue
+            slot_pos = self.get_slot_position(h_idx)
+            if slot_pos is None:
+                continue
+            try:
+                hp = read_hero_hp_ratio(screen, slot_pos)
+            except Exception:
+                hp = None
+            raw_ai_unit = str((h_cfg or {}).get("ai_unit") or "").strip()
+            raw_scanned = str((h_cfg or {}).get("scanned_unit") or "").strip()
+            unit_hint = (
+                raw_ai_unit if (raw_ai_unit and raw_ai_unit.lower() != "auto") else raw_scanned
+            ).lower()
+            is_warden = ("warden" in unit_hint and "apprentice" not in unit_hint) or unit_hint == "gw"
+            threshold = self.WARDEN_HP_RESCUE_THRESHOLD if is_warden else self.HERO_HP_RESCUE_THRESHOLD
+            if hp is not None and hp <= threshold:
+                if ui is not None:
+                    ui.log(
+                        f"[AI] Hero S{h_idx + 1} HP kritis ({int(round(hp * 100))}%)! "
+                        f"Auto-aktif Skill Hero darurat!"
+                    )
+                triggered = self._trigger_hero_abilities([(h_idx, h_cfg)], ui)
+                activated_ability_slots.add(h_idx)
+                rescued += 1
+                if not triggered:
+                    break
+        return rescued
+
+    def _execute_ai_deploy(
+        self,
+        slot_pos,
+        delay,
+        mapped_points,
+        qty,
+        ui,
+        is_outer_spawn=False,
+        is_hero=False,
+        style="point",
+    ):
+        """Pilih slot terkalibrasi (1x untuk Hero/Siege, double-tap untuk Troops/Spells) lalu deploy `qty` klik."""
+        if not ui.bot_running:
+            return False
+
+        slot_x = int(slot_pos[0]) + random.randint(-4, 4)
+        slot_y = int(slot_pos[1]) + random.randint(-4, 4)
+        self.adb.click_canonical(slot_x, slot_y)
+        if is_hero:
+            if not self._sleep(0.07 + random.uniform(0.01, 0.03), ui):
+                return False
+        else:
+            if not self._sleep(0.06 + random.uniform(0.01, 0.02), ui):
+                return False
+            self.adb.click_canonical(slot_x, slot_y)
+            if not self._sleep(0.09 + random.uniform(0.01, 0.03), ui):
+                return False
+
+        points = self._build_smooth_deploy_points(
+            mapped_points,
+            qty,
+            is_outer_spawn=is_outer_spawn,
+            style=style,
+        )
+        if not points:
+            return bool(ui.bot_running)
+
+        if hasattr(self.adb, "tap_batch_canonical"):
+            jitter_d = min(0.04, delay * 0.25) if delay > 0 else 0.0
+            self.adb.tap_batch_canonical(
+                points,
+                delay=delay,
+                stop_check=lambda: not ui.bot_running,
+                delay_jitter=jitter_d,
+            )
+            return bool(ui.bot_running)
+
+        for rx, ry in points:
+            if not ui.bot_running:
+                return False
+            self.adb.click_canonical(rx, ry)
+            human_delay = max(0.04, delay + random.uniform(-0.02, 0.05))
+            if not self._sleep(human_delay, ui):
+                return False
+        return bool(ui.bot_running)
+
+    def _run_phase4_monitoring(
+        self,
+        target,
+        eye,
+        ui,
+        start_time,
+        hero_slots,
+        hero_deployed_at,
+        reward_mode="Focus",
+        activated_ability_slots=None,
+    ):
+        """FASE 4 bersama (dipakai deploy_dynamic & deploy_ai_timeline):
+        Auto Hero Ability (untuk Hero yang belum diaktifkan), Pick a Reward fast-poll,
+        Auto Surrender / End Battle, dan deteksi match selesai alami."""
+        if not ui.bot_running:
+            return False
+
+        surrender_setting = target.get("surrender", "60s")
+        ability_setting = target.get("ability_delay", "20s")
+        surrender_time = _parse_seconds(surrender_setting, default=None)
+        ability_sec = _parse_seconds(ability_setting, default=None)
+
+        activated = set(activated_ability_slots or ())
+        remaining_hero_slots = [(i, s) for i, s in (hero_slots or []) if i not in activated]
+        ability_done = (
+            (ability_sec is None)
+            or (hero_deployed_at is None)
+            or (not remaining_hero_slots)
+        )
+
+        ui.log(
+            f"[*] FASE 4: Monitoring Match (Surrender: {surrender_setting} | "
+            f"Ability: {ability_setting})..."
+        )
+
+        last_check_ts = time.time()
+        last_pick_ts = last_check_ts
+        last_hp_ts = last_check_ts
+        check_interval = 2.0
+        pick_interval = 0.60
+        hp_interval = 0.80
+
+        while ui.bot_running:
+            now = time.time()
+            elapsed = now - start_time
+
+            # Auto Hero Ability (diukur dari hero_deployed_at) dengan proteksi pre & post Pick a Reward
+            if not ability_done and (now - hero_deployed_at) >= ability_sec:
+                self._clear_pick_reward_if_present(eye, ui, reward_mode)
+                if not ui.bot_running:
+                    return False
+                ui.log(f"[!] Hero Ability Aktif ({ability_setting} setelah deploy Hero)!")
+                if not self._trigger_hero_abilities(remaining_hero_slots, ui):
+                    return False
+                # Jika Pick a Reward tiba-tiba muncul tepat saat klik Hero ult, tutup lalu re-trigger ult!
+                if self._clear_pick_reward_if_present(eye, ui, reward_mode):
+                    if not ui.bot_running:
+                        return False
+                    ui.log("[!] Pick a Reward muncul saat Hero Ability, mengaktifkan ulang Skill Hero...")
+                    if not self._trigger_hero_abilities(remaining_hero_slots, ui):
+                        return False
+                for h_idx, _ in remaining_hero_slots:
+                    activated.add(h_idx)
+                remaining_hero_slots = []
+                ability_done = True
+
+            # Auto Surrender (diukur dari mulai battle / deploy pertama)
+            if surrender_time is not None and elapsed >= surrender_time:
+                if not self._perform_surrender(eye, ui, surrender_time, reward_mode=reward_mode):
+                    return False
+                break
+
+            # Cek selesai alami & popup Pick a Reward (full check tiap 2.0s)
+            if (now - last_check_ts) >= check_interval:
+                last_check_ts = now
+                last_pick_ts = now
+                screen = self.adb.capture_screen()
+                if not ui.bot_running:
+                    return False
+                if screen is not None:
+                    if hasattr(eye, "detect_screen"):
+                        state, bpos = eye.detect_screen(screen)
+                        if state == "PICK_REWARD":
+                            self._invoke_pick_reward(
+                                reward_mode, ui,
+                                banner_pos=bpos,
+                                screen_shape=getattr(screen, "shape", None),
+                            )
+                            if not self._sleep(0.25, ui):
+                                return False
+                            # Verifikasi cepat jika klik pertama kebetulan saat animasi slide-in
+                            self._clear_pick_reward_if_present(eye, ui, reward_mode, max_clears=2)
+                            continue
+                        if state in (
+                            "CONNECTION_LOST",
+                            "BATTLE_END",
+                            "HOME",
+                            "EVENT_CHEST",
+                            "EVENT_CONTINUE",
+                            "STAR_BONUS",
+                        ):
+                            ui.log(f"[*] Match selesai secara alami ({state}).")
+                            break
+                        if state == "SURRENDER_MODAL":
+                            ui.log("[*] Modal Surrender terdeteksi, lanjut ke konfirmasi...")
+                            break
+                    else:
+                        if eye.find_template(screen, "templates/return_home.png", 0.65)[0]:
+                            ui.log("[*] Match selesai secara alami.")
+                            break
+                    # Closed-loop Hero HP rescue memakai frame yang baru saja diambil (zero extra ADB)
+                    if (now - last_hp_ts) >= hp_interval and remaining_hero_slots:
+                        last_hp_ts = now
+                        self._check_hero_hp_rescue(
+                            screen, remaining_hero_slots, activated, ui
+                        )
+                        if not ui.bot_running:
+                            return False
+                        remaining_hero_slots = [
+                            (i, s) for i, s in remaining_hero_slots if i not in activated
+                        ]
+                        if not remaining_hero_slots:
+                            ability_done = True
+            # Fast-poll Pick a Reward (~15ms) tiap 0.6s agar langsung klik seketika popup muncul!
+            elif (now - last_pick_ts) >= pick_interval:
+                last_pick_ts = now
+                captured_pick_screen = [None]
+
+                def _cap_pick():
+                    frm = self.adb.capture_screen()
+                    captured_pick_screen[0] = frm
+                    return frm
+
+                cleared_pick = self._clear_pick_reward_if_present(
+                    eye, ui, reward_mode, max_clears=2, capture_fn=_cap_pick
+                )
+                if not ui.bot_running:
+                    return False
+                if (
+                    not cleared_pick
+                    and (now - last_hp_ts) >= hp_interval
+                    and remaining_hero_slots
+                ):
+                    last_hp_ts = now
+                    self._check_hero_hp_rescue(
+                        captured_pick_screen[0], remaining_hero_slots, activated, ui
+                    )
+                    if not ui.bot_running:
+                        return False
+                    remaining_hero_slots = [
+                        (i, s) for i, s in remaining_hero_slots if i not in activated
+                    ]
+                    if not remaining_hero_slots:
+                        ability_done = True
+
+            if not self._sleep(0.25 + random.uniform(0.01, 0.05), ui):
+                return False
+
+        return bool(ui.bot_running)
+
+    def deploy_ai_timeline(self, plan, target, eye, ui):
+        """Eksekusi Battle Timeline dari AI Strategist / Local Funnel dengan pause-aware clock,
+        proteksi Pick a Reward, dan transisi mulus ke FASE 4 Monitoring."""
+        if not ui.bot_running:
+            return False
+
+        raw_timeline = plan.get("timeline") if isinstance(plan, dict) else None
+        base_map = plan.get("base_map") if isinstance(plan, dict) else None
+        point_map = base_map.get("points") if isinstance(base_map, dict) else None
+
+        if (
+            not isinstance(raw_timeline, list)
+            or not raw_timeline
+            or not isinstance(point_map, dict)
+            or not point_map
+        ):
+            ui.log("[!] Plan AI kosong / tidak valid, beralih ke Mode Manual Pattern...")
+            return self.deploy_dynamic(target, eye, ui)
+
+        def _step_time(st):
+            try:
+                return max(0.0, float(st.get("t", 0.0)))
+            except (ValueError, TypeError):
+                return 0.0
+
+        steps = sorted([st for st in raw_timeline if isinstance(st, dict)], key=_step_time)
+        if not steps:
+            ui.log("[!] Timeline AI kosong, beralih ke Mode Manual Pattern...")
+            return self.deploy_dynamic(target, eye, ui)
+
+        source = plan.get("source", "ai")
+        analysis = str(plan.get("analysis") or "").strip()
+        slots = target.get("slots", [])
+        reward_mode = target.get("reward_mode", "Focus")
+
+        deploy_steps = [
+            st for st in steps if str(st.get("action", "deploy") or "deploy").strip().lower() == "deploy"
+        ]
+        ui.log(
+            f"[*] Mode Auto AI ({source}, {len(steps)} steps / {len(deploy_steps)} deploy): "
+            f"{analysis or 'Menjalankan Battle Timeline...'}"
+        )
+
+        battle_start = time.time()
+        paused_total = 0.0
+        deployed_hero_slots = []
+        deployed_hero_indices = set()
+        hero_deployed_at = None
+        activated_ability_slots = set()
+        depleted_slots = set()
+        flushed_troop_slots = set()
+
+        # Map scanned_army units by 1-based slot so Hero HP rescue knows Grand Warden even when GUI says "Auto"
+        scanned_by_slot = {}
+        for entry in (plan.get("scanned_army") or []):
+            if isinstance(entry, dict):
+                try:
+                    sn = int(entry.get("slot", 0))
+                    u = str(entry.get("unit", "") or "").strip()
+                    if sn >= 1 and u:
+                        scanned_by_slot[sn] = u
+                except (ValueError, TypeError):
+                    pass
+
+        # Track the last deploy step index for each slot so main core troops can auto-flush leftovers
+        last_deploy_step_idx = {}
+        slot_planned_qty = {}
+        for s_idx, st in enumerate(steps):
+            if str(st.get("action", "deploy") or "deploy").strip().lower() == "deploy":
+                try:
+                    sn = int(st.get("slot", 0))
+                    sq = max(1, int(st.get("qty", 1)))
+                    if sn >= 1:
+                        last_deploy_step_idx[sn] = s_idx
+                        slot_planned_qty[sn] = slot_planned_qty.get(sn, 0) + sq
+                except (ValueError, TypeError):
+                    pass
+
+        outer_point_ids = {f"P{i}" for i in range(1, 17)}
+        inner_zone_ids = {f"Z{i}" for i in range(1, 10)}
+        outer_points = {}
+        for k, v in point_map.items():
+            uk = str(k).strip().upper()
+            if uk in outer_point_ids and isinstance(v, (list, tuple)) and len(v) >= 2:
+                try:
+                    outer_points[uk] = (int(round(float(v[0]))), int(round(float(v[1]))))
+                except (ValueError, TypeError):
+                    continue
+
+        last_cap_screen = None
+        last_cap_ts = 0.0
+        frame_cache_ttl = 0.65
+
+        def _invalidate_frame_cache():
+            nonlocal last_cap_screen, last_cap_ts
+            last_cap_screen = None
+            last_cap_ts = 0.0
+
+        def _get_cached_screen(force=False):
+            nonlocal last_cap_screen, last_cap_ts
+            now = time.time()
+            if (
+                not force
+                and last_cap_screen is not None
+                and 0.0 <= (now - last_cap_ts) < frame_cache_ttl
+            ):
+                return last_cap_screen
+            frame = self.adb.capture_screen()
+            if frame is not None:
+                last_cap_screen = frame
+                last_cap_ts = time.time()
+            else:
+                _invalidate_frame_cache()
+            return frame
+
+        def _clear_reward_timed(max_clears=3, force_fresh=False):
+            nonlocal paused_total
+            t0 = time.time()
+            first_call = [True]
+
+            def _cap():
+                use_force = force_fresh and first_call[0]
+                first_call[0] = False
+                return _get_cached_screen(force=use_force)
+
+            cleared = self._clear_pick_reward_if_present(
+                eye,
+                ui,
+                reward_mode,
+                max_clears=max_clears,
+                capture_fn=_cap,
+                on_clear=_invalidate_frame_cache,
+            )
+            if cleared:
+                _invalidate_frame_cache()
+                paused_total += max(0.0, time.time() - t0)
+            return cleared
+
+        for step_idx, step in enumerate(steps):
+            if not ui.bot_running:
+                return False
+
+            target_t = _step_time(step)
+            wait_rem = target_t - (time.time() - battle_start - paused_total)
+            if wait_rem > 0:
+                poll_during_wait = wait_rem >= 1.0
+                last_wait_poll = time.time()
+                while ui.bot_running:
+                    now = time.time()
+                    rem = target_t - (now - battle_start - paused_total)
+                    if rem <= 0:
+                        break
+                    if (
+                        poll_during_wait
+                        and (now - battle_start) >= 3.0
+                        and (now - last_wait_poll) >= 0.60
+                    ):
+                        last_wait_poll = now
+                        cleared = _clear_reward_timed(max_clears=2, force_fresh=True)
+                        if not ui.bot_running:
+                            return False
+                        if cleared:
+                            continue
+                        if any(
+                            h_idx not in activated_ability_slots
+                            for h_idx, _ in deployed_hero_slots
+                        ):
+                            rescued = self._check_hero_hp_rescue(
+                                _get_cached_screen(),
+                                deployed_hero_slots,
+                                activated_ability_slots,
+                                ui,
+                            )
+                            if not ui.bot_running:
+                                return False
+                            if rescued:
+                                _invalidate_frame_cache()
+                    if not self._sleep(min(0.15, rem), ui):
+                        return False
+
+            if not ui.bot_running:
+                return False
+
+            action = str(step.get("action", "deploy") or "deploy").strip().lower()
+            note = str(step.get("note") or "").strip()
+            try:
+                slot_num = int(step.get("slot", 0))
+            except (ValueError, TypeError):
+                continue
+
+            if action == "ability":
+                _clear_reward_timed()
+                if not ui.bot_running:
+                    return False
+
+                if slot_num == 0:
+                    if deployed_hero_slots:
+                        target_heroes = [
+                            (i, s)
+                            for i, s in deployed_hero_slots
+                            if i not in activated_ability_slots
+                        ]
+                    else:
+                        target_heroes = [
+                            (i, s)
+                            for i, s in enumerate(slots)
+                            if s.get("type") in HERO_TYPES
+                            and self.get_slot_position(i) is not None
+                            and i not in activated_ability_slots
+                        ]
+                elif slot_num >= 1:
+                    slot_idx = slot_num - 1
+                    if slot_idx in activated_ability_slots:
+                        continue
+                    slot_pos = self.get_slot_position(slot_idx)
+                    if slot_pos is None:
+                        ui.log(
+                            f"[!] Skip Slot {slot_num}: belum dikalibrasi "
+                            f"(hanya {len(self.slot_coords)} slot terkalibrasi)."
+                        )
+                        continue
+                    screen = _get_cached_screen()
+                    if not ui.bot_running:
+                        return False
+                    if (
+                        np is not None
+                        and isinstance(screen, np.ndarray)
+                        and screen.size > 0
+                        and screen.ndim == 3
+                        and self._is_slot_depleted(screen, slot_pos)
+                    ):
+                        ui.log(
+                            f"[AI] Slot S{slot_num} sudah habis/nonaktif (x0), skip tanpa spam!"
+                        )
+                        continue
+                    slot_cfg = slots[slot_idx] if 0 <= slot_idx < len(slots) else {"type": "Hero"}
+                    target_heroes = [(slot_idx, slot_cfg)]
+                else:
+                    continue
+
+                if not target_heroes:
+                    continue
+
+                slot_label = "Semua" if slot_num == 0 else f"S{slot_num}"
+                ui.log(
+                    f"[AI] Hero Ability Aktif (Slot {slot_label})"
+                    f"{f' - {note}' if note else ''}!"
+                )
+                if not self._trigger_hero_abilities(target_heroes, ui):
+                    return False
+                _invalidate_frame_cache()
+                if _clear_reward_timed():
+                    if not ui.bot_running:
+                        return False
+                    ui.log(
+                        "[!] Pick a Reward muncul saat AI Hero Ability, "
+                        "mengaktifkan ulang Skill Hero..."
+                    )
+                    if not self._trigger_hero_abilities(target_heroes, ui):
+                        return False
+                    _invalidate_frame_cache()
+                for h_idx, _ in target_heroes:
+                    activated_ability_slots.add(h_idx)
+                continue
+
+            if slot_num < 1:
+                continue
+
+            slot_idx = slot_num - 1
+            slot_pos = self.get_slot_position(slot_idx)
+            if slot_pos is None:
+                ui.log(
+                    f"[!] Skip Slot {slot_num}: belum dikalibrasi "
+                    f"(hanya {len(self.slot_coords)} slot terkalibrasi)."
+                )
+                continue
+
+            if action == "siege_pop":
+                _clear_reward_timed()
+                if not ui.bot_running:
+                    return False
+                ui.log(f"[AI] Pecah Siege (Slot S{slot_num})!{f' ({note})' if note else ''}")
+                sx = int(slot_pos[0]) + random.randint(-3, 3)
+                sy = int(slot_pos[1]) + random.randint(-3, 3)
+                self.adb.click_canonical(sx, sy)
+                _invalidate_frame_cache()
+                if not self._sleep(0.12 + random.uniform(0.01, 0.04), ui):
+                    return False
+                continue
+
+            if action != "deploy":
+                continue
+
+            slot_cfg = slots[slot_idx] if 0 <= slot_idx < len(slots) else {}
+            unit_type = slot_cfg.get("type", "Troops")
+            if unit_type == "Empty":
+                continue
+            if slot_idx in depleted_slots:
+                ui.log(f"[AI] Skip Slot S{slot_num}: sudah habis (x0).")
+                continue
+
+            is_outer_unit = unit_type not in SPELL_TYPES
+            raw_pts = step.get("points") or []
+            mapped_pts = []
+            valid_ids = []
+            remapped_notes = []
+            for pid in raw_pts:
+                key = str(pid).strip().upper()
+                if is_outer_unit and key not in outer_point_ids and (key in inner_zone_ids or key in point_map):
+                    if not outer_points:
+                        continue
+                    z_coord = point_map.get(key)
+                    if isinstance(z_coord, (list, tuple)) and len(z_coord) >= 2:
+                        try:
+                            zx, zy = float(z_coord[0]), float(z_coord[1])
+                            nearest_pid, nearest_xy = min(
+                                outer_points.items(),
+                                key=lambda item: (item[1][0] - zx) ** 2 + (item[1][1] - zy) ** 2,
+                            )
+                        except (ValueError, TypeError):
+                            nearest_pid, nearest_xy = next(iter(outer_points.items()))
+                    else:
+                        nearest_pid, nearest_xy = next(iter(outer_points.items()))
+                    mapped_pts.append(nearest_xy)
+                    valid_ids.append(nearest_pid)
+                    remapped_notes.append(f"{key}->{nearest_pid}")
+                    continue
+                if key in point_map:
+                    coord = point_map[key]
+                    if isinstance(coord, (list, tuple)) and len(coord) >= 2:
+                        try:
+                            mapped_pts.append(
+                                (int(round(float(coord[0]))), int(round(float(coord[1]))))
+                            )
+                            valid_ids.append(key)
+                        except (ValueError, TypeError):
+                            continue
+            if remapped_notes:
+                ui.log(
+                    f"[!] Red-Area Safety: remap Slot {slot_num} [{unit_type}] "
+                    f"{', '.join(remapped_notes)}"
+                )
+            if not mapped_pts:
+                ui.log(
+                    f"[!] Skip AI Step Slot {slot_num}: tidak ada titik koordinat valid ({raw_pts})."
+                )
+                continue
+
+            try:
+                qty = max(1, int(step.get("qty", slot_cfg.get("qty", 1))))
+            except (ValueError, TypeError):
+                qty = 1
+
+            delay = self._resolve_slot_delay(slot_cfg, self._default_delay_for_type(unit_type))
+            style = str(step.get("style", "") or "").strip().lower() or "point"
+
+            if (time.time() - battle_start) >= 3.0:
+                _clear_reward_timed()
+                if not ui.bot_running:
+                    return False
+
+            screen = _get_cached_screen()
+            if not ui.bot_running:
+                return False
+            if (
+                np is not None
+                and isinstance(screen, np.ndarray)
+                and screen.size > 0
+                and screen.ndim == 3
+                and self._is_slot_depleted(screen, slot_pos)
+            ):
+                ui.log(f"[AI] Slot S{slot_num} sudah habis/nonaktif (x0), skip tanpa spam!")
+                depleted_slots.add(slot_idx)
+                continue
+
+            pts_label = ",".join(valid_ids[:4]) + ("..." if len(valid_ids) > 4 else "")
+            ui.log(
+                f" -> [AI t={target_t:.1f}s] Slot {slot_num} [{unit_type}] x{qty} @ {pts_label}"
+                f"{f' ({note})' if note else ''}"
+            )
+
+            is_hero = unit_type in HERO_TYPES
+            is_single_select = is_hero or (unit_type in SIEGE_TYPES)
+            if not self._execute_ai_deploy(
+                slot_pos,
+                delay,
+                mapped_pts,
+                qty,
+                ui,
+                is_outer_spawn=is_outer_unit,
+                is_hero=is_single_select,
+                style=style,
+            ):
+                return False
+            _invalidate_frame_cache()
+
+            if is_hero:
+                if slot_idx not in deployed_hero_indices:
+                    deployed_hero_indices.add(slot_idx)
+                    enriched_cfg = dict(slot_cfg) if isinstance(slot_cfg, dict) else {"type": "Hero"}
+                    if (
+                        not str(enriched_cfg.get("ai_unit", "") or "").strip()
+                        or str(enriched_cfg.get("ai_unit", "")).strip().lower() == "auto"
+                    ) and slot_num in scanned_by_slot:
+                        enriched_cfg["scanned_unit"] = scanned_by_slot[slot_num]
+                    deployed_hero_slots.append((slot_idx, enriched_cfg))
+                hero_deployed_at = time.time()
+            elif (time.time() - battle_start) >= 3.0:
+                if _clear_reward_timed():
+                    if not ui.bot_running:
+                        return False
+                    ui.log(
+                        f"[!] Pick a Reward muncul saat AI deploy Slot {slot_num} [{unit_type}], "
+                        f"mengeksekusi ulang agar tidak ter-skip..."
+                    )
+                    if not self._execute_ai_deploy(
+                        slot_pos,
+                        delay,
+                        mapped_pts,
+                        qty,
+                        ui,
+                        is_outer_spawn=is_outer_unit,
+                        is_hero=is_single_select,
+                        style=style,
+                    ):
+                        return False
+                    _invalidate_frame_cache()
+
+            # Main Core Troop Leftover Flush: after final wave of a main troop slot (qty >= 4),
+            # if a real screenshot shows the slot is STILL NOT gray (x0) because 1-3 taps hit a Red Area,
+            # flush remaining troops cleanly onto the safest outer point so ZERO Dragons sit unused!
+            if (
+                unit_type in TROOP_TYPES
+                and slot_idx not in flushed_troop_slots
+                and last_deploy_step_idx.get(slot_num) == step_idx
+                and slot_planned_qty.get(slot_num, 0) >= 4
+            ):
+                flushed_troop_slots.add(slot_idx)
+                if not self._sleep(0.22, ui):
+                    return False
+                chk_screen = _get_cached_screen(force=True)
+                if (
+                    np is not None
+                    and isinstance(chk_screen, np.ndarray)
+                    and chk_screen.size > 0
+                    and chk_screen.ndim == 3
+                    and float(chk_screen.std()) >= 3.0
+                    and not self._is_slot_depleted(chk_screen, slot_pos)
+                ):
+                    flush_qty = min(4, max(2, slot_planned_qty.get(slot_num, 4) // 3))
+                    ui.log(
+                        f"[AI] Slot S{slot_num} [{unit_type}] masih tersisa di bar, "
+                        f"auto-flush x{flush_qty} ke titik aman agar pasukan utama turun 100%!"
+                    )
+                    if not self._execute_ai_deploy(
+                        slot_pos,
+                        0.06,
+                        mapped_pts[:2],
+                        flush_qty,
+                        ui,
+                        is_outer_spawn=True,
+                        is_hero=False,
+                        style="line",
+                    ):
+                        return False
+                    _invalidate_frame_cache()
+
+        return self._run_phase4_monitoring(
+            target=target,
+            eye=eye,
+            ui=ui,
+            start_time=battle_start,
+            hero_slots=deployed_hero_slots,
+            hero_deployed_at=hero_deployed_at,
+            reward_mode=reward_mode,
+            activated_ability_slots=activated_ability_slots,
+        )
 
     def deploy_dynamic(self, target, eye, ui):
         if not ui.bot_running:
@@ -407,100 +1315,16 @@ class AttackLogic:
                     return False
 
         # --- FASE 4: MONITORING ABILITY & SURRENDER ---
-        if not ui.bot_running:
-            return False
-
-        surrender_setting = target.get("surrender", "60s")
-        ability_setting = target.get("ability_delay", "20s")
-        surrender_time = _parse_seconds(surrender_setting, default=None)
-        ability_sec = _parse_seconds(ability_setting, default=None)
-
-        ability_done = (ability_sec is None) or (hero_deployed_at is None) or (not hero_slots)
-
-        ui.log(
-            f"[*] FASE 4: Monitoring Match (Surrender: {surrender_setting} | "
-            f"Ability: {ability_setting})..."
+        return self._run_phase4_monitoring(
+            target=target,
+            eye=eye,
+            ui=ui,
+            start_time=start_time,
+            hero_slots=hero_slots,
+            hero_deployed_at=hero_deployed_at,
+            reward_mode=reward_mode,
+            activated_ability_slots=None,
         )
-
-        last_check_ts = time.time()
-        last_pick_ts = last_check_ts
-        check_interval = 2.0
-        pick_interval = 0.60
-
-        while ui.bot_running:
-            now = time.time()
-            elapsed = now - start_time
-
-            # Auto Hero Ability (diukur dari hero_deployed_at) dengan proteksi pre & post Pick a Reward
-            if not ability_done and (now - hero_deployed_at) >= ability_sec:
-                self._clear_pick_reward_if_present(eye, ui, reward_mode)
-                if not ui.bot_running:
-                    return False
-                ui.log(f"[!] Hero Ability Aktif ({ability_setting} setelah deploy Hero)!")
-                if not self._trigger_hero_abilities(hero_slots, ui):
-                    return False
-                # Jika Pick a Reward tiba-tiba muncul tepat saat klik Hero ult, tutup lalu re-trigger ult!
-                if self._clear_pick_reward_if_present(eye, ui, reward_mode):
-                    if not ui.bot_running:
-                        return False
-                    ui.log("[!] Pick a Reward muncul saat Hero Ability, mengaktifkan ulang Skill Hero...")
-                    if not self._trigger_hero_abilities(hero_slots, ui):
-                        return False
-                ability_done = True
-
-            # Auto Surrender (diukur dari mulai battle / deploy pertama)
-            if surrender_time is not None and elapsed >= surrender_time:
-                if not self._perform_surrender(eye, ui, surrender_time, reward_mode=reward_mode):
-                    return False
-                break
-
-            # Cek selesai alami & popup Pick a Reward (full check tiap 2.0s)
-            if (now - last_check_ts) >= check_interval:
-                last_check_ts = now
-                last_pick_ts = now
-                screen = self.adb.capture_screen()
-                if not ui.bot_running:
-                    return False
-                if screen is not None:
-                    if hasattr(eye, "detect_screen"):
-                        state, bpos = eye.detect_screen(screen)
-                        if state == "PICK_REWARD":
-                            self._invoke_pick_reward(
-                                reward_mode, ui,
-                                banner_pos=bpos,
-                                screen_shape=getattr(screen, "shape", None),
-                            )
-                            if not self._sleep(0.25, ui):
-                                return False
-                            # Verifikasi cepat jika klik pertama kebetulan saat animasi slide-in
-                            self._clear_pick_reward_if_present(eye, ui, reward_mode, max_clears=2)
-                            continue
-                        if state in (
-                            "CONNECTION_LOST",
-                            "BATTLE_END",
-                            "HOME",
-                            "EVENT_CHEST",
-                            "EVENT_CONTINUE",
-                            "STAR_BONUS",
-                        ):
-                            ui.log(f"[*] Match selesai secara alami ({state}).")
-                            break
-                        if state == "SURRENDER_MODAL":
-                            ui.log("[*] Modal Surrender terdeteksi, lanjut ke konfirmasi...")
-                            break
-                    else:
-                        if eye.find_template(screen, "templates/return_home.png", 0.65)[0]:
-                            ui.log("[*] Match selesai secara alami.")
-                            break
-            # Fast-poll Pick a Reward (~15ms) tiap 0.6s agar langsung klik seketika popup muncul!
-            elif (now - last_pick_ts) >= pick_interval:
-                last_pick_ts = now
-                self._clear_pick_reward_if_present(eye, ui, reward_mode, max_clears=2)
-
-            if not self._sleep(0.25 + random.uniform(0.01, 0.05), ui):
-                return False
-
-        return bool(ui.bot_running)
 
     def _perform_surrender(self, eye, ui, surrender_time, reward_mode="Focus"):
         """Klik Surrender lalu Okay memakai deteksi template dulu (fallback koordinat kanonik),

@@ -8,6 +8,11 @@ venv/
 env/
 .pytest_cache/
 
+# Local AI secrets (never commit API keys!)
+ai_secrets.json
+.env
+.env.local
+
 # Debug & temporary screenshots
 temp_screen.png
 debug_screen.png

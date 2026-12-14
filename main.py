@@ -82,6 +82,7 @@ class BotEngine:
         self.attacks_completed = 0
         self._stopped_notified = False
         self._zoomed_out_search = False
+        self._pending_ai_plan = None
 
     # ---------- HELPERS ----------
 
@@ -102,6 +103,7 @@ class BotEngine:
             )
 
     def _stop_cleanly(self, reason=""):
+        self._pending_ai_plan = None
         if self._stopped_notified:
             return
         self._stopped_notified = True
@@ -224,6 +226,7 @@ class BotEngine:
     def _handle_connection_lost(self, pos, target=None):
         """Tangani popup 'Connection lost / Another device' dengan delay reload yang bisa diatur."""
         self.detect_misses = 0
+        self._pending_ai_plan = None
         self.returning_since = time.time()
         self._set_state("CONNECTION_LOST")
         raw_delay = (target or {}).get("reload_delay", "Auto")
@@ -298,6 +301,118 @@ class BotEngine:
             return True
         return False
 
+    @staticmethod
+    def _summarize_active_slots(slots, slot_limit=None):
+        items = list(slots or [])
+        if slot_limit is not None and slot_limit > 0:
+            items = items[:int(slot_limit)]
+        active_count = 0
+        total_units = 0
+        for s in items:
+            if not isinstance(s, dict):
+                continue
+            utype = str(s.get("type", "") or "").strip().lower()
+            if not utype or utype == "empty":
+                continue
+            try:
+                qty = int(str(s.get("qty", 0) or 0).strip())
+            except ValueError:
+                qty = 0
+            if qty > 0:
+                active_count += 1
+                total_units += qty
+        return active_count, total_units
+
+    def _prepare_ai_plan(self, screen, target):
+        """Analisis base musuh dengan AI Strategist secara aman; return plan dict atau None untuk fallback Manual."""
+        try:
+            from ai_strategist import plan_attack
+        except Exception as e:
+            self.ui.log(f"[!] Modul AI Strategist tidak tersedia ({e}).")
+            self.ui.log("[AI] Fallback ke Mode Manual Pattern...")
+            return None
+
+        slot_coords = getattr(self.ui.logic, "slot_coords", None)
+        slot_limit = len(slot_coords) if slot_coords else None
+        raw_slots = target.get("slots", []) or []
+        active_count, total_units = self._summarize_active_slots(raw_slots, slot_limit=slot_limit)
+        self.ui.log(f"[AI] Pasukan aktif: {active_count} slot ({total_units} unit)")
+        if active_count == 1 and total_units == 1 and slot_coords and len(slot_coords) >= 3:
+            self.ui.log(
+                f"[!] PERINGATAN: Slot Pasukan hanya 1 slot (qty=1), padahal {len(slot_coords)} slot sudah terkalibrasi! "
+                "Pilih Profil (misal: Haste / baru) atau tambahkan slot pasukan di tab Auto Farm agar AI tidak hanya deploy 1 troop."
+            )
+
+        self.ui.log("[AI] Menganalisis base musuh & menyusun Battle Timeline...")
+        try:
+            try:
+                plan = plan_attack(
+                    screen,
+                    target.get("slots", []),
+                    target,
+                    slot_limit=slot_limit,
+                    slot_coords=slot_coords,
+                )
+            except TypeError as te:
+                if "slot_coords" not in str(te):
+                    raise
+                plan = plan_attack(
+                    screen,
+                    target.get("slots", []),
+                    target,
+                    slot_limit=slot_limit,
+                )
+        except Exception as e:
+            self.ui.log(f"[!] AI Strategist gagal ({e}).")
+            self.ui.log("[AI] Fallback ke Mode Manual Pattern...")
+            return None
+
+        if (
+            isinstance(plan, dict)
+            and plan.get("timeline")
+            and plan.get("source") != "manual_fallback"
+        ):
+            source = plan.get("source", "ai")
+            ms = float(plan.get("latency_ms", 0.0) or 0.0)
+            analysis = str(plan.get("analysis") or "").strip()
+            err = str(plan.get("error") or "").strip()
+            if err and source == "local_funnel":
+                self.ui.log(f"[!] Vision LLM fallback ke Local Funnel ({err})")
+            archetype = str(plan.get("archetype") or "").strip()
+            scanned_army = plan.get("scanned_army") or []
+            scan_summary = ""
+            if scanned_army:
+                try:
+                    from army_scanner import format_scanned_army_summary
+
+                    scan_summary = str(format_scanned_army_summary(scanned_army) or "").strip()
+                except Exception:
+                    parts = []
+                    if isinstance(scanned_army, list):
+                        for item in scanned_army:
+                            if not isinstance(item, dict):
+                                continue
+                            s_num = item.get("slot")
+                            unit = str(item.get("unit") or "").strip()
+                            if s_num and unit:
+                                qty = item.get("qty")
+                                parts.append(
+                                    f"S{s_num}:{unit}(x{qty})" if qty else f"S{s_num}:{unit}"
+                                )
+                    scan_summary = ", ".join(parts)
+            if archetype or scan_summary:
+                self.ui.log(
+                    f"[AI] Taktik: {archetype or '-'} | Scan: {scan_summary or '-'}"
+                )
+            self.ui.log(f"[AI] Strategi siap ({source}, {ms:.0f}ms): {analysis}")
+            return plan
+
+        err = str(plan.get("error") or "").strip() if isinstance(plan, dict) else ""
+        if err:
+            self.ui.log(f"[!] AI Strategist tidak menghasilkan timeline ({err}).")
+        self.ui.log("[AI] Fallback ke Mode Manual Pattern...")
+        return None
+
     # ---------- LOOP UTAMA ----------
 
     def run(self):
@@ -324,8 +439,14 @@ class BotEngine:
 
         # State ATTACKING langsung deploy tanpa perlu screenshot tambahan
         if self.STATE == "ATTACKING":
-            self.ui.log("[*] Menjalankan Serangan Pola Dinamis...")
-            self.ui.logic.deploy_dynamic(target, self.ui.eye, self.ui)
+            plan = self._pending_ai_plan
+            self._pending_ai_plan = None
+            if plan and hasattr(self.ui.logic, "deploy_ai_timeline"):
+                self.ui.log("[*] Menjalankan Serangan Auto AI Timeline...")
+                self.ui.logic.deploy_ai_timeline(plan, target, self.ui.eye, self.ui)
+            else:
+                self.ui.log("[*] Menjalankan Serangan Pola Dinamis...")
+                self.ui.logic.deploy_dynamic(target, self.ui.eye, self.ui)
             if not self.ui.bot_running:
                 return
             self.attacks_completed += 1
@@ -356,6 +477,7 @@ class BotEngine:
             self._handle_detect_screen(screen, max_attacks, target=target)
 
         elif self.STATE == "HOME":
+            self._pending_ai_plan = None
             if self._try_handle_event_overlay(screen, target):
                 return
             f, p, _ = self._find_any(screen, HOME_TEMPLATES, 0.65)
@@ -434,6 +556,9 @@ class BotEngine:
                     self.ui.adb.zoom_out()
                     if not self._sleep(0.35):
                         return
+                    zoomed_screen = self.ui.adb.capture_screen()
+                    if zoomed_screen is not None:
+                        screen = zoomed_screen
 
             loot = self._read_all_loot(screen)
             g, e, d = loot["gold"], loot["elixir"], loot["dark"]
@@ -453,6 +578,14 @@ class BotEngine:
             if evaluate_loot(g, e, d, min_gold, min_elixir, min_dark, loot_mode):
                 self.ui.log("[+] Loot Cocok! Memulai Deploy Commander...")
                 self._update_stats(attacks=1, gold=g, elixir=e, dark=d)
+                attack_mode = str(target.get("attack_mode", "manual") or "manual").strip().lower()
+                if attack_mode == "auto_ai":
+                    self._pending_ai_plan = self._prepare_ai_plan(screen, target)
+                    if not self.ui.bot_running:
+                        self._pending_ai_plan = None
+                        return
+                else:
+                    self._pending_ai_plan = None
                 self._set_state("ATTACKING")
             else:
                 self.ui.adb.click(p_next[0], p_next[1])
@@ -480,6 +613,7 @@ class BotEngine:
             if f_home:
                 self.ui.log("[+] Sudah berada di layar HOME!")
                 self._zoomed_out_search = False
+                self._pending_ai_plan = None
                 self._set_state("HOME")
                 self._check_max_attacks(max_attacks)
                 return
@@ -559,6 +693,7 @@ class BotEngine:
         elif detected == "HOME":
             self.detect_misses = 0
             self._zoomed_out_search = False
+            self._pending_ai_plan = None
             self._set_state("HOME")
             if self._check_max_attacks(max_attacks):
                 return

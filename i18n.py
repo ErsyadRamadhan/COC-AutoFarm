@@ -63,6 +63,10 @@ STRINGS = {
         # Navigation & config save
         "tab_farming": "Auto Farm",
         "tab_recorder": "Rekam Pola",
+        "tab_ai": "AI Strategist",
+        "mode_manual": "Manual",
+        "mode_auto_ai": "Auto AI",
+        "tip_attack_mode": "Mode serangan: Manual (pola terekam) atau Auto AI (analisis base otomatis)",
         "shortcut_hint": "F3: Rekam  |  Ctrl+S: Simpan",
         "btn_save_cfg": "Simpan Pengaturan",
         "btn_save_cfg_dirty": "Simpan Pengaturan ●",
@@ -98,6 +102,7 @@ STRINGS = {
         "col_unit": "UNIT",
         "col_qty": "JML",
         "col_pattern": "POLA",
+        "col_ai_unit": "UNIT AI",
         "col_delay": "JEDA",
         "delay_auto": "Otomatis",
         "tip_grip": "Tahan & geser atas/bawah untuk pindah urutan slot",
@@ -140,6 +145,37 @@ STRINGS = {
         "saved_preview_more": "  +{n} lagi",
         "saved_preview_empty": "{sel}: 0 titik tersimpan.",
         "saved_preview_error": "{sel}: gagal membaca JSON.",
+
+        # AI Strategist tab
+        "card_ai_config": "Konfigurasi Vision LLM",
+        "lbl_ai_provider": "Provider",
+        "lbl_ai_model": "Model",
+        "lbl_ai_apikey": "API Key",
+        "lbl_ai_endpoint": "Endpoint URL",
+        "lbl_ai_fallback": "Fallback",
+        "ai_fallback_funnel": "Local Funnel",
+        "ai_fallback_manual": "Pattern Manual",
+        "btn_save_apikey": "Simpan Key",
+        "btn_show_key": "Tampil",
+        "btn_hide_key": "Tutup",
+        "ai_key_saved_badge": "Key tersimpan (lokal)",
+        "ai_key_empty_badge": "Belum ada key",
+        "card_ai_preview": "Preview Analisis Base & Battle Timeline",
+        "btn_test_ai": "Uji Analisis Base",
+        "btn_testing_ai": "Menganalisis...",
+        "ai_preview_hint": (
+            "  Klik 'Uji Analisis Base' untuk memetakan titik P1..P16 (Hijau), Z1..Z9 (Kuning),\n"
+            "  dan rute serangan AI (Biru) dari screenshot emulator atau temp_screen.png."
+        ),
+        "ai_win_preview_title": "Preview Analisis Base AI",
+        "ai_preview_legend": "Hijau: P1..P16 (Perimeter)  |  Kuning: Z1..Z9 & Panah Serangan  |  Biru: Rute AI",
+        "ai_preview_no_image": "Tidak ada device ADB terhubung dan temp_screen.png tidak ditemukan.",
+        "btn_close": "Tutup",
+        "tip_hero_eq": "Pilih maks. 2 Equipment Hero (tanpa Supercell API)",
+        "dlg_hero_eq_title": "Equipment Hero: {hero}",
+        "dlg_hero_eq_sub": "Pilih maksimal 2 equipment yang dipakai Hero ini (kosongkan = Auto AI).",
+        "btn_hero_eq_clear": "Reset (Auto)",
+        "dlg_hero_eq_max": "Maksimal 2 equipment per Hero!",
 
         # Modals & prompts
         "btn_save": "Simpan",
@@ -245,6 +281,14 @@ STRINGS = {
         "log_start_no_dev": "[!] Tidak ada device ADB! Klik ⟳ dulu.",
         "log_engine_crash": "[!] Engine error: {err}",
         "log_lang_changed": "[*] Bahasa diubah ke Bahasa Indonesia (ID).",
+        "log_ai_key_saved": "[AI] API key ({provider}) disimpan lokal ke ai_secrets.json.",
+        "log_ai_mode_changed": "[AI] Mode serangan diubah ke: {mode}.",
+        "log_ai_test_done": "[AI] Analisis selesai ({source}): {steps} langkah, sisi {side} ({ms:.0f}ms).",
+        "log_ai_test_err": "[!] Uji Analisis Base error: {err}",
+        "log_slots_restored_profile": "[i] Slot terakhir dipulihkan: {count} slot (Profil: {name}).",
+        "log_slots_restored": "[i] Slot terakhir dipulihkan: {count} slot.",
+        "log_active_army_summary": "[*] Pasukan aktif ({mode}): {slots} slot ({units} unit).",
+        "log_single_slot_warning": "[!] PERINGATAN: Slot Pasukan hanya 1 slot (qty=1), padahal {calib} slot sudah terkalibrasi! Pilih Profil (misal: Haste / baru) atau tambahkan slot agar bot tidak hanya deploy 1 unit.",
     },
     "EN": {
         # Header & status
@@ -259,6 +303,10 @@ STRINGS = {
         # Navigation & config save
         "tab_farming": "Farming",
         "tab_recorder": "Pattern Recorder",
+        "tab_ai": "AI Strategist",
+        "mode_manual": "Manual",
+        "mode_auto_ai": "Auto AI",
+        "tip_attack_mode": "Attack mode: Manual (recorded patterns) or Auto AI (automatic base analysis)",
         "shortcut_hint": "F3: Record  |  Ctrl+S: Save",
         "btn_save_cfg": "Save Config",
         "btn_save_cfg_dirty": "Save Config ●",
@@ -294,6 +342,7 @@ STRINGS = {
         "col_unit": "UNIT",
         "col_qty": "QTY",
         "col_pattern": "PATTERN",
+        "col_ai_unit": "AI UNIT",
         "col_delay": "DELAY",
         "delay_auto": "Auto",
         "tip_grip": "Hold & drag up/down to reorder slot",
@@ -336,6 +385,37 @@ STRINGS = {
         "saved_preview_more": "  +{n} more",
         "saved_preview_empty": "{sel}: 0 saved points.",
         "saved_preview_error": "{sel}: failed to read JSON.",
+
+        # AI Strategist tab
+        "card_ai_config": "Vision LLM Configuration",
+        "lbl_ai_provider": "Provider",
+        "lbl_ai_model": "Model",
+        "lbl_ai_apikey": "API Key",
+        "lbl_ai_endpoint": "Endpoint URL",
+        "lbl_ai_fallback": "Fallback",
+        "ai_fallback_funnel": "Local Funnel",
+        "ai_fallback_manual": "Manual Pattern",
+        "btn_save_apikey": "Save Key",
+        "btn_show_key": "Show",
+        "btn_hide_key": "Hide",
+        "ai_key_saved_badge": "Key saved (local)",
+        "ai_key_empty_badge": "No API key",
+        "card_ai_preview": "Base Analysis & Battle Timeline Preview",
+        "btn_test_ai": "Test AI Analysis",
+        "btn_testing_ai": "Analyzing...",
+        "ai_preview_hint": (
+            "  Click 'Test AI Analysis' to map P1..P16 (Green), Z1..Z9 (Amber),\n"
+            "  and AI-selected attack points (Blue) from the emulator or temp_screen.png."
+        ),
+        "ai_win_preview_title": "AI Base Analysis Preview",
+        "ai_preview_legend": "Green: P1..P16 (Perimeter)  |  Gold: Z1..Z9 & Attack Arrow  |  Blue: AI Route",
+        "ai_preview_no_image": "No ADB device connected and temp_screen.png was not found.",
+        "btn_close": "Close",
+        "tip_hero_eq": "Select up to 2 Hero Equipments (no Supercell API needed)",
+        "dlg_hero_eq_title": "Hero Equipment: {hero}",
+        "dlg_hero_eq_sub": "Select up to 2 equipments equipped on this Hero (empty = Auto AI).",
+        "btn_hero_eq_clear": "Reset (Auto)",
+        "dlg_hero_eq_max": "Maximum 2 equipments per Hero!",
 
         # Modals & prompts
         "btn_save": "Save",
@@ -441,6 +521,14 @@ STRINGS = {
         "log_start_no_dev": "[!] No ADB device! Click ⟳ first.",
         "log_engine_crash": "[!] Engine crash: {err}",
         "log_lang_changed": "[*] Language switched to English (EN).",
+        "log_ai_key_saved": "[AI] API key ({provider}) saved locally to ai_secrets.json.",
+        "log_ai_mode_changed": "[AI] Attack mode switched to: {mode}.",
+        "log_ai_test_done": "[AI] Analysis complete ({source}): {steps} steps, side {side} ({ms:.0f}ms).",
+        "log_ai_test_err": "[!] AI Analysis test error: {err}",
+        "log_slots_restored_profile": "[i] Restored last slots: {count} slot(s) (Profile: {name}).",
+        "log_slots_restored": "[i] Restored last slots: {count} slot(s).",
+        "log_active_army_summary": "[*] Active army ({mode}): {slots} slot(s) ({units} unit(s)).",
+        "log_single_slot_warning": "[!] WARNING: Army Slots only has 1 slot (qty=1), while {calib} slots are calibrated! Select a Profile (e.g. Haste / baru) or add slots so the bot does not deploy just 1 unit.",
     },
 }
 
